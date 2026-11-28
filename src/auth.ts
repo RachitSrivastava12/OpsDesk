@@ -120,14 +120,17 @@ export type AuthedRequest = Request & {
   authMethod?: 'session' | 'token';
 };
 
+// Explicit fields (no TypeScript parameter properties) so the sources also run under Node's
+// built-in type stripping in production, without a TypeScript loader.
 export class HttpError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-    public details?: string[],
-    public headers?: Record<string, string>,
-  ) {
+  status: number;
+  details?: string[];
+  headers?: Record<string, string>;
+  constructor(status: number, message: string, details?: string[], headers?: Record<string, string>) {
     super(message);
+    this.status = status;
+    this.details = details;
+    this.headers = headers;
   }
 }
 

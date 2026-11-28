@@ -72,8 +72,10 @@ const BACKOFF_CAP_MS = 16_000;
 
 /** A provider rate limit we did not wait out. `retryAfterMs` (when known) tells the caller when to try again. */
 export class AiRateLimitError extends Error {
-  constructor(message: string, readonly retryAfterMs: number | null) {
+  readonly retryAfterMs: number | null;
+  constructor(message: string, retryAfterMs: number | null) {
     super(message);
+    this.retryAfterMs = retryAfterMs;
   }
 }
 

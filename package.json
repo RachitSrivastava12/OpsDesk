@@ -10,6 +10,7 @@
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
     "worker": "tsx src/worker.ts",
+    "start:render": "node src/start-render.ts",
     "mcp": "tsx src/mcp-stdio.ts",
     "web": "vite --config frontend/vite.config.ts",
     "build": "prisma generate && tsc --noEmit && vite build --config frontend/vite.config.ts",

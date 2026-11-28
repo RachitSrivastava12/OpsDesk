@@ -4,22 +4,23 @@
 
 import { errorMessage } from '../log.ts';
 
+export interface ProviderErrorOptions {
+  status?: number;
+  /** Retrying later may succeed (rate limit, 5xx, network). */
+  retryable?: boolean;
+  /** The request may have been processed: never blindly resend a non-idempotent write. */
+  ambiguous?: boolean;
+  /** Credentials rejected (revoked / expired). */
+  auth?: boolean;
+  retryAfterMs?: number;
+  code?: string;
+}
+
 export class ProviderError extends Error {
-  constructor(
-    message: string,
-    public readonly opts: {
-      status?: number;
-      /** Retrying later may succeed (rate limit, 5xx, network). */
-      retryable?: boolean;
-      /** The request may have been processed: never blindly resend a non-idempotent write. */
-      ambiguous?: boolean;
-      /** Credentials rejected (revoked / expired). */
-      auth?: boolean;
-      retryAfterMs?: number;
-      code?: string;
-    } = {},
-  ) {
+  readonly opts: ProviderErrorOptions;
+  constructor(message: string, opts: ProviderErrorOptions = {}) {
     super(message);
+    this.opts = opts;
   }
   get status() {
     return this.opts.status;

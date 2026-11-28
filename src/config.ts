@@ -38,7 +38,8 @@ export const config = {
   appUrl: (process.env.APP_URL || `http://localhost:${process.env.PORT || 4000}`).replace(/\/+$/, ''),
   port: int('PORT', 4000, 1, 65535),
   host: process.env.HOST || '127.0.0.1',
-  redisUrl: process.env.REDIS_URL || 'redis://127.0.0.1:6380',
+  // REDIS_URL, or REDIS_HOST + REDIS_PORT (how a Render Blueprint references a Key Value instance).
+  redisUrl: process.env.REDIS_URL || (process.env.REDIS_HOST ? `redis://${process.env.REDIS_HOST}:${process.env.REDIS_PORT || 6379}` : 'redis://127.0.0.1:6380'),
   queuePrefix: process.env.QUEUE_PREFIX || 'opsdesk',
   /** Global hard kill switch. When false no agent work runs for any organization. */
   agentEnabled: process.env.AGENT_ENABLED !== 'false',

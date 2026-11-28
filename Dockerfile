@@ -1,8 +1,10 @@
-# OpsDesk API + worker image (same image, different command).
+# OpsDesk image: one image, several roles.
 #   docker build -t opsdesk .
-#   docker run ... opsdesk                 -> API (npm start)
-#   docker run ... opsdesk npm run worker  -> worker
-#   docker run ... opsdesk npm run db:migrate  -> apply migrations (non-destructive, run once per release)
+#   docker run ... opsdesk                          -> API (npm start)
+#   docker run ... opsdesk npm run worker           -> worker
+#   docker run ... opsdesk npm run db:migrate       -> apply migrations (non-destructive)
+#   docker run ... opsdesk node src/start-render.ts -> migrations, then API + worker in one container
+#                                                      (single free instance, e.g. Render free plan)
 
 FROM node:24-alpine AS deps
 WORKDIR /app
@@ -25,5 +27,6 @@ COPY --from=build --chown=opsdesk:opsdesk /app/src ./src
 COPY --from=build --chown=opsdesk:opsdesk /app/frontend/dist ./frontend/dist
 USER opsdesk
 EXPOSE 4000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD wget -qO- "http://127.0.0.1:${PORT}/health" >/dev/null || exit 1
+# Shell form so ${PORT} is expanded at run time (platforms such as Render set PORT, e.g. 10000).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD wget -qO- "http://127.0.0.1:${PORT:-4000}/health" >/dev/null || exit 1
 CMD ["npm", "start"]

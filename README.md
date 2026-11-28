@@ -394,76 +394,123 @@ This applies only to non-Shopify orders that carry a Stripe PaymentIntent. Live 
     unrecoverable, and stores or mailboxes must be reconnected.
 - **Health:** `GET /health` (liveness, `apiVersion`) and `GET /ready` (PostgreSQL + Redis).
 
-## Deploying to Render
+## Deploying to Render (free tier)
 
-`render.yaml` is a Render Blueprint for four resources:
+`render.yaml` is a Render Blueprint that deploys OpsDesk entirely on Render's **free** plans:
 
-| Resource | Type | Notes |
+| Resource | Plan | What runs there |
 |---|---|---|
-| `opsdesk-web` | Web service (Docker) | API + built React app (Express serves `frontend/dist` with SPA fallback). Health check `/ready`. Runs `npm run db:migrate` (non-destructive `prisma migrate deploy`) before each deploy. |
-| `opsdesk-worker` | Background worker (Docker, `npm run worker`) | Agent runs, Gmail sync, email outbox, reconciliation. |
-| `opsdesk-db` | PostgreSQL 18 | Tables live in schema `opsdesk_app`. |
-| `opsdesk-kv` | Key Value (Valkey) | BullMQ queue. `noeviction`, private network only. |
+| `opsdesk` web service (Docker) | `free` (0.1 CPU, 512 MB) | `node src/start-render.ts`: applies migrations, then runs the **API** (which also serves the built React app with SPA fallback) and the **BullMQ worker** as two processes in one container. |
+| `opsdesk-db` PostgreSQL 18 | `free` (1 GB) | All tables, in schema `opsdesk_app`. |
+| `opsdesk-kv` Key Value (Valkey) | `free` (25 MB) | The job queue. `noeviction`, internal network only. |
 
-Web and worker share every setting through the `opsdesk-shared` environment group, plus the same
-`DATABASE_URL` and `REDIS_URL` references.
+**How the single container works** (`src/start-render.ts`):
 
-**Cost.** Applying the Blueprint creates paid resources. Workers have no free plan, and the web
-service's pre-deploy migration step needs a paid plan. Review each plan on the Blueprint screen first;
-nothing is provisioned until you click Apply.
+1. **Startup migrations.** Runs `prisma migrate deploy`, which only applies pending migrations (never resets
+   or drops data, and holds an advisory lock). It retries 6 times with backoff while the database starts;
+   if migrations still fail it exits non-zero, so a broken release never serves traffic. This replaces a
+   `preDeployCommand`, which free services cannot use. Set `RUN_MIGRATIONS_ON_START=false` to skip.
+2. **Processes.** Starts the API and worker with plain Node (built-in TypeScript type stripping, no
+   loader), each with a bounded heap (`CHILD_MAX_OLD_SPACE_MB`, default 160).
+3. **Shutdown.** On `SIGTERM` (redeploy, restart, spin-down) it forwards the signal to both and waits up to
+   25 s for a clean stop. Render sends `SIGKILL` 30 s after `SIGTERM`.
+4. **Crashes.** If either process exits unexpectedly, it stops the other and exits with code 1, so Render
+   restarts the whole service instead of running an API without a worker.
 
-### Steps
+**Measured memory** (production image, 512 MB container limit, simulated AI):
 
-1. Push the repository to GitHub, including `render.yaml`.
-2. In Render, choose **New → Blueprint**, select the repository and review the four resources and plans.
-3. When prompted, enter the values marked `sync: false`. Enter them for both services:
-   - `OPENROUTER_API_KEY`: your OpenRouter key.
-   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`: the Google OAuth web client.
-   - `APP_URL`: enter `https://opsdesk-web.onrender.com` (or the URL Render shows for the web service). No trailing slash.
-4. Click **Apply**. Render creates the database and Key Value instance, builds the image, runs the
-   migration, then starts the web service and the worker.
-5. Copy the web service's public URL. If it differs from what you entered for `APP_URL`, update `APP_URL`
-   on **both** services and redeploy.
-6. In Google Cloud Console → **APIs & Services → Credentials** → your OAuth client, add this authorized
-   redirect URI exactly:
+| State | Memory |
+|---|---|
+| Idle | 211 MB |
+| After 10 demo sessions, 126 API calls and 40 agent runs | 232 MB |
+| Peak (during startup migrations) | 346 MB |
+
+Real OpenRouter runs use more memory per request than the simulated agent, so watch **Metrics** in the
+Render dashboard. If the instance runs out of memory, lower `CHILD_MAX_OLD_SPACE_MB` or upgrade the plan.
+
+### Free-tier limitations
+
+- **Sleeping:** the service spins down after 15 minutes without inbound HTTP traffic, and spin-up takes
+  about a minute. **The worker sleeps with it**, so while it is asleep:
+  - new Gmail messages are not imported;
+  - queued replies are not sent.
+
+  Work resumes, with nothing lost, on the next visit. Optional workarounds: an external uptime monitor
+  pinging `/health` every 10 minutes (750 free instance hours per month is enough for one always-on
+  service), or Gmail Pub/Sub push, whose webhook wakes the service.
+- **Database expiry:** a free Render Postgres database expires **30 days after creation**. There is a
+  14-day grace period to upgrade, after which Render deletes it. Free databases have **no backups**, and a
+  workspace can have only one. Upgrade before day 30 to keep data.
+- **Non-persistent Redis:** free Key Value has no persistence and may be restarted at any time, which
+  clears the queue. OpsDesk keeps all state in PostgreSQL; the worker's periodic sweep re-dispatches queued
+  runs, outbox emails and pending work, so a Redis restart delays work but does not lose it. Free Key Value
+  allows 50 connections; OpsDesk used 6 under load (and 3 of PostgreSQL's 100).
+- **Other limits:** one instance (no scaling); local files are lost on restart; rollbacks only to recent
+  deploys.
+- **AI:** the free OpenRouter model has a low daily limit. When it is hit, tickets go to *Needs attention*
+  instead of being answered.
+
+### Deploy steps
+
+1. Push the repository (including `render.yaml`) to GitHub.
+2. In Render: **New → Blueprint**, select the repository. Check that all three resources show **Free**.
+3. When prompted, enter:
+   - `APP_URL`: `https://opsdesk.onrender.com`, or `https://<name>.onrender.com` if Render assigns a different
+     name. No trailing slash.
+   - `OPENROUTER_API_KEY`
+   - `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (Google OAuth web client)
+4. Click **Apply**. The first build takes a few minutes. The logs should show, in order:
+   - `Applying pending database migrations`
+   - `Started api`
+   - `Started worker`
+   - `OpsDesk API listening on http://0.0.0.0:10000`
+   - `OpsDesk worker starting`
+5. If the service URL differs from what you entered, update `APP_URL` under the service's
+   **Environment** tab. Render redeploys automatically.
+6. In **Google Cloud Console → APIs & Services → Credentials**, open your OAuth client and add this
+   authorized redirect URI:
 
    ```
-   https://<your-web-service>.onrender.com/api/integrations/gmail/callback
+   https://<your-service>.onrender.com/api/integrations/gmail/callback
    ```
 
-   It must be `{APP_URL}/api/integrations/gmail/callback`. With the OAuth consent screen in
+   It must be exactly `{APP_URL}/api/integrations/gmail/callback`. While the consent screen is in
    *Testing* mode, add each mailbox you will connect as a test user.
-7. Check that `https://<your-web-service>.onrender.com/ready` returns
-   `{"status":"ready","checks":{"database":true,"redis":true}}`, and that the worker's logs show
-   `OpsDesk worker starting`.
-8. Register an account, create a workspace, connect Gmail in onboarding, choose the support label, then
-   send a test email from a *different* address. The test sender must match your Gmail filter so the
-   message gets the label.
+7. Open `https://<your-service>.onrender.com/ready`. It should return
+   `{"status":"ready","checks":{"database":true,"redis":true}}`.
+8. Register, create a workspace, connect Gmail, choose the support label and turn on automation. Then
+   send a test email from a *different* address that your Gmail filter labels.
 
-### Environment variables
+### Environment variables (all set by `render.yaml` unless marked "entered")
 
-| Variable | Where | Value |
-|---|---|---|
-| `DATABASE_URL` | both, from `opsdesk-db` | set by the Blueprint |
-| `REDIS_URL` | both, from `opsdesk-kv` | set by the Blueprint |
-| `APP_URL` | both, entered | `https://<web>.onrender.com`. Must be https. Used for OAuth callbacks, cookies and origin checks. |
-| `OPENROUTER_API_KEY` | both, entered | secret |
-| `OPENROUTER_MODEL` | group | explicit model id; routers such as `openrouter/auto` are refused |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | both, entered | secret |
-| `ENCRYPTION_KEY` | group, generated once by Render | 32 random bytes, base64. Encrypts stored Gmail tokens. **Back it up; never regenerate it** (use the rotation procedure instead). |
-| `ENCRYPTION_KEY_ID` | group | `k1` |
-| `NODE_ENV=production`, `HOST=0.0.0.0`, `TRUST_PROXY=true`, `COOKIE_SECURE=true` | group | Render terminates TLS at its proxy. `TRUST_PROXY` trusts exactly one hop. |
-| `PORT` | web | `10000` |
-| `AI_PROVIDER=openrouter`, `DATABASE_SCHEMA=opsdesk_app`, `QUEUE_PREFIX=opsdesk` | group | |
-| `FEATURE_SHOPIFY=false`, `FEATURE_PAYMENTS=false`, `PAYMENT_PROVIDER=mock`, `ALLOW_LIVE_PAYMENTS=false` | group | Launch settings. Startup refuses `ALLOW_LIVE_PAYMENTS=true` without `FEATURE_PAYMENTS=true`. |
-| Optional | group | `AI_ORG_DAILY_REQUESTS`, `AI_SERVER_DAILY_REQUESTS`, `MAX_CONCURRENT_RUNS_PER_ORG`, `GMAIL_PUBSUB_TOPIC` + `GMAIL_PUSH_AUDIENCE` + `GMAIL_PUSH_SERVICE_ACCOUNT` (see `.env.example`) |
+| Variable | Value |
+|---|---|
+| `APP_URL` (entered) | Public https URL. Used for OAuth callbacks, secure cookies and origin checks. |
+| `OPENROUTER_API_KEY` (entered) | Secret |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (entered) | Secret |
+| `DATABASE_URL` | From `opsdesk-db` (`connectionString`) |
+| `REDIS_HOST`, `REDIS_PORT` | From `opsdesk-kv`. The app builds `redis://HOST:PORT`. A full `REDIS_URL` also works. |
+| `ENCRYPTION_KEY` | Generated once by Render (base64 256-bit). Encrypts stored Gmail tokens. **Copy it somewhere safe, and never regenerate it** (use the rotation procedure). |
+| `NODE_ENV=production`, `HOST=0.0.0.0`, `PORT=10000`, `TRUST_PROXY=true`, `COOKIE_SECURE=true` | Render terminates TLS at its proxy. `TRUST_PROXY` trusts exactly one hop. |
+| `AI_PROVIDER=openrouter`, `OPENROUTER_MODEL` | An explicit model id. Routers such as `openrouter/auto` are refused. |
+| `FEATURE_SHOPIFY=false`, `FEATURE_PAYMENTS=false`, `PAYMENT_PROVIDER=mock`, `ALLOW_LIVE_PAYMENTS=false` | Shopify and refund execution stay disabled. |
+| `CHILD_MAX_OLD_SPACE_MB=160` | Heap limit per process. |
+| `DATABASE_SCHEMA=opsdesk_app`, `QUEUE_PREFIX=opsdesk`, `ENCRYPTION_KEY_ID=k1` | |
 
-Production startup refuses an http `APP_URL`, insecure cookies, a missing `ENCRYPTION_KEY`, dev
-overrides, router models and live Stripe keys. No secret is stored in `render.yaml` or the image.
+Production startup refuses:
+
+- an http `APP_URL`, insecure cookies or a missing `ENCRYPTION_KEY`;
+- dev overrides, router models and live Stripe keys;
+- `ALLOW_LIVE_PAYMENTS` without `FEATURE_PAYMENTS`.
+
+No secret is stored in `render.yaml` or the image.
 
 **Public demo safety.** Demo sessions always use simulated AI, simulated payments and simulated email
 (replies are recorded, never sent). They cannot connect Gmail, switch to real AI, enable payments or
 create regular workspaces, and they are rate-limited per IP (`AUTH_DEMO_MAX_PER_IP`).
+
+**Scaling up later.** On paid plans, run the API (`npm start`) and the worker (`npm run worker`) as
+separate services, and move migrations to a `preDeployCommand` (`npm run db:migrate`).
 
 ## Using the app
 
