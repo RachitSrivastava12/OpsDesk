@@ -1,0 +1,737 @@
+// OpsDesk application schema.
+// All tables live in a dedicated PostgreSQL schema (DATABASE_SCHEMA, default "opsdesk_app"),
+// so they never collide with pre-existing tables in "public" (e.g. public.customers).
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  ADMIN
+  VIEWER
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  REFUNDED
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  WAITING_APPROVAL
+  // The agent asked the customer for information and is waiting for their reply.
+  WAITING_CUSTOMER
+  RESOLVED
+  NEEDS_ATTENTION
+}
+
+enum TicketIntent {
+  ORDER_STATUS
+  REFUND
+  CANCELLATION
+  GENERAL
+}
+
+enum RunStatus {
+  QUEUED
+  RUNNING
+  WAITING_APPROVAL
+  COMPLETED
+  FAILED
+}
+
+enum ToolExecutionStatus {
+  SUCCEEDED
+  FAILED
+  DENIED
+}
+
+enum ApprovalAction {
+  REFUND
+  CANCEL_ORDER
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXECUTED
+  FAILED
+}
+
+enum RefundStatus {
+  // Row persisted, request not yet dispatched to the provider.
+  PENDING
+  SUCCEEDED
+  FAILED
+  // Request dispatched; outcome not yet recorded (a crash here is reconciled, never blindly resent).
+  SUBMITTING
+  // Provider accepted the refund but has not confirmed it yet.
+  PROCESSING
+  // Ambiguous outcome (timeout, network error). Must be reconciled with the provider before any retry.
+  UNKNOWN
+}
+
+enum EmailStatus {
+  // Accepted by the provider (Gmail). Acceptance is not proof of delivery to the recipient.
+  SENT
+  FAILED
+  // Persisted in the outbox, waiting for the sender worker.
+  QUEUED
+  // Claimed by the sender worker; provider call in flight.
+  SENDING
+  // Recorded locally only (demo / no mailbox connected). Never left OpsDesk.
+  SIMULATED
+  // Ambiguous provider outcome; reconciled against the mailbox before any resend.
+  UNKNOWN
+}
+
+enum TicketSource {
+  FORM
+  MANUAL
+  GMAIL
+  DEMO
+}
+
+// How the customer's identity behind a ticket was established. Financial actions require
+// something stronger than a self-asserted email address.
+enum IdentityStatus {
+  UNVERIFIED
+  // Gmail ingestion with DMARC/DKIM alignment for the sender's domain (Authentication-Results).
+  VERIFIED_EMAIL
+  // A workspace member created the ticket or explicitly verified the customer.
+  OPERATOR_VERIFIED
+  // Fictional sample data (demo workspaces); simulated execution only.
+  SAMPLE
+}
+
+enum DataSource {
+  SAMPLE
+  SHOPIFY
+}
+
+enum ConnectionStatus {
+  // OAuth started but not completed.
+  PENDING
+  CONNECTED
+  // Authorized, but a recent operation failed (see lastError).
+  ERROR
+  // The provider rejected our credentials (revoked or expired). Reconnect required.
+  REVOKED
+  DISCONNECTED
+  // Shopify app uninstalled by the merchant.
+  UNINSTALLED
+}
+
+enum SyncStatus {
+  IDLE
+  RUNNING
+  SUCCEEDED
+  FAILED
+}
+
+enum WebhookEventStatus {
+  RECEIVED
+  PROCESSED
+  FAILED
+  IGNORED
+}
+
+enum InboundStatus {
+  TICKET_CREATED
+  APPENDED
+  IGNORED
+}
+
+enum AiProviderKind {
+  MOCK
+  OPENAI
+  OPENROUTER
+}
+
+enum PaymentProviderKind {
+  MOCK
+  STRIPE
+}
+
+enum IntegrationProvider {
+  OPENAI
+  OPENROUTER
+  STRIPE
+}
+
+enum IntegrationStatus {
+  UNVERIFIED
+  VERIFIED
+  FAILED
+}
+
+enum ActorType {
+  SYSTEM
+  AGENT
+  USER
+  CUSTOMER
+}
+
+model Organization {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  name        String
+  agentPaused Boolean  @default(false)
+  pausedAt    DateTime?
+  isDemo      Boolean  @default(false)
+
+  // Agent configuration and business policies. Enforced by the backend at the tool boundary.
+  aiProvider            AiProviderKind      @default(MOCK)
+  aiModel               String              @default("gpt-4.1-mini")
+  paymentProvider       PaymentProviderKind @default(MOCK)
+  refundWindowDays      Int                 @default(30)
+  maxAgentRefundCents   Int                 @default(50000)
+  allowCancellations    Boolean             @default(true)
+  maxAgentSteps         Int                 @default(12)
+  maxToolCallsPerRun    Int                 @default(25)
+  agentTimeoutMs        Int                 @default(60000)
+  onboardingCompletedAt DateTime?
+  // Real-money refunds (non-test Shopify transactions). Off by default; also requires the server
+  // to allow it (ALLOW_LIVE_PAYMENTS=true). Test-mode refunds never need this.
+  livePaymentsEnabled     Boolean   @default(false)
+  livePaymentsEnabledAt   DateTime?
+  livePaymentsEnabledById String?
+  // Automatically start the agent for tickets ingested from a connected mailbox.
+  emailAutomationEnabled  Boolean   @default(false)
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  users       User[]
+  customers   Customer[]
+  orders      Order[]
+  tickets     SupportTicket[]
+  runs        AgentRun[]
+  tools       ToolExecution[]
+  approvals   ApprovalRequest[]
+  refunds     Refund[]
+  emails      EmailMessage[]
+  auditEvents AuditEvent[]
+  integrations OrgIntegration[]
+  shopifyStore ShopifyStore?
+  gmailAccount GmailAccount?
+  inboundMessages InboundMessage[]
+
+  @@map("organizations")
+}
+
+// A member of an organization. Linked to a login Account (password sessions) and/or holding
+// an API token for programmatic access.
+model User {
+  id           String   @id @default(cuid())
+  orgId        String
+  accountId    String?
+  email        String
+  name         String
+  role         UserRole @default(VIEWER)
+  // SHA-256 of the API token. The plaintext token is never stored.
+  apiTokenHash String?  @unique
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  org       Organization      @relation(fields: [orgId], references: [id])
+  account   Account?          @relation(fields: [accountId], references: [id])
+  decisions ApprovalRequest[]
+
+  @@unique([orgId, email])
+  @@unique([orgId, accountId])
+  @@map("users")
+}
+
+model Customer {
+  id        String   @id @default(cuid())
+  orgId     String
+  email     String
+  name      String
+  source            DataSource @default(SAMPLE)
+  // Shopify customer GID. Only email and name are imported; no addresses or phone numbers.
+  shopifyCustomerId String?
+  redactedAt        DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  org     Organization    @relation(fields: [orgId], references: [id])
+  orders  Order[]
+  tickets SupportTicket[]
+
+  @@unique([orgId, email])
+  @@unique([orgId, id])
+  @@unique([orgId, shopifyCustomerId])
+  @@map("customers")
+}
+
+model Order {
+  id              String      @id @default(cuid())
+  orgId           String
+  customerId      String
+  number          String
+  status          OrderStatus @default(PAID)
+  totalCents      Int
+  currency        String      @default("usd")
+  items           Json
+  // Stripe PaymentIntent id (test mode). Never exposed to the AI agent.
+  paymentIntentId String?
+  // Where the order lives. SHOPIFY orders are refunded through Shopify only (never Stripe).
+  source            DataSource @default(SAMPLE)
+  externalId        String?
+  externalName      String?
+  // Provider updatedAt of the version we hold; older webhook payloads never overwrite newer data.
+  externalUpdatedAt DateTime?
+  financialStatus   String?
+  fulfillmentStatus String?
+  refundedCents     Int        @default(0)
+  // Shopify test order (bogus gateway / test mode): refunds move no real money.
+  test              Boolean    @default(false)
+  syncedAt          DateTime?
+  placedAt        DateTime    @default(now())
+  shippedAt       DateTime?
+  deliveredAt     DateTime?
+  cancelledAt     DateTime?
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  org      Organization @relation(fields: [orgId], references: [id])
+  // Composite FK: an order can only reference a customer in the same organization.
+  customer Customer     @relation(fields: [orgId, customerId], references: [orgId, id])
+  refund   Refund?
+
+  @@unique([orgId, number])
+  @@unique([orgId, id])
+  @@unique([orgId, source, externalId])
+  @@index([orgId, customerId])
+  @@map("orders")
+}
+
+model SupportTicket {
+  id            String        @id @default(cuid())
+  orgId         String
+  customerId    String?
+  customerEmail String
+  subject       String
+  body          String
+  status        TicketStatus  @default(OPEN)
+  intent        TicketIntent?
+  source        TicketSource   @default(MANUAL)
+  identity      IdentityStatus @default(UNVERIFIED)
+  identityNote  String?
+  gmailThreadId String?
+  lastInboundAt DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  org      Organization   @relation(fields: [orgId], references: [id])
+  customer Customer?      @relation(fields: [customerId], references: [id])
+  runs     AgentRun[]
+  emails   EmailMessage[]
+  inbound  InboundMessage[]
+
+  @@unique([orgId, id])
+  @@index([orgId, gmailThreadId])
+  @@index([orgId, status, createdAt])
+  @@index([orgId, createdAt])
+  @@map("support_tickets")
+}
+
+model AgentRun {
+  id             String    @id @default(cuid())
+  orgId          String
+  ticketId       String
+  status         RunStatus @default(QUEUED)
+  // "mock" or "openai". Recorded per run so mock output is never mistaken for real AI output.
+  aiProvider     String
+  model          String
+  steps          Int       @default(0)
+  maxSteps       Int
+  attempts       Int       @default(0)
+  // OpenAI-format conversation, persisted after every step so runs survive restarts.
+  messages       Json      @default("[]")
+  summary        String?
+  lastError      String?
+  leaseToken     String?
+  leaseExpiresAt DateTime?
+  queuedAt       DateTime  @default(now())
+  startedAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  org       Organization      @relation(fields: [orgId], references: [id])
+  ticket    SupportTicket     @relation(fields: [orgId, ticketId], references: [orgId, id])
+  tools     ToolExecution[]
+  approvals ApprovalRequest[]
+  emails    EmailMessage[]
+
+  @@unique([orgId, id])
+  @@index([status, queuedAt])
+  @@index([orgId, createdAt])
+  @@index([ticketId])
+  @@map("agent_runs")
+}
+
+model ToolExecution {
+  id         String              @id @default(cuid())
+  orgId      String
+  runId      String
+  toolCallId String?
+  name       String
+  input      Json
+  output     Json?
+  status     ToolExecutionStatus
+  error      String?
+  durationMs Int
+  createdAt  DateTime            @default(now())
+
+  org Organization @relation(fields: [orgId], references: [id])
+  run AgentRun     @relation(fields: [orgId, runId], references: [orgId, id])
+
+  @@index([runId, createdAt])
+  @@index([orgId, createdAt])
+  @@map("tool_executions")
+}
+
+model ApprovalRequest {
+  id               String         @id @default(cuid())
+  orgId            String
+  runId            String
+  action           ApprovalAction
+  // Exact parameters the human approves. parametersDigest = sha256(canonical JSON of parameters).
+  parameters       Json
+  parametersDigest String
+  status           ApprovalStatus @default(PENDING)
+  agentReason      String?
+  decidedById      String?
+  decidedAt        DateTime?
+  decisionNote     String?
+  executedAt       DateTime?
+  result           Json?
+  error            String?
+  // Set once the outcome has been handed back to the agent conversation.
+  reportedAt       DateTime?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  org       Organization @relation(fields: [orgId], references: [id])
+  run       AgentRun     @relation(fields: [orgId, runId], references: [orgId, id])
+  decidedBy User?        @relation(fields: [decidedById], references: [id])
+  refund    Refund?
+
+  @@unique([runId, parametersDigest])
+  @@index([orgId, status, createdAt])
+  @@map("approval_requests")
+}
+
+model Refund {
+  id               String       @id @default(cuid())
+  orgId            String
+  // One refund per order: the database itself rejects duplicate refunds.
+  orderId          String       @unique
+  approvalId       String       @unique
+  amountCents      Int
+  currency         String
+  status           RefundStatus @default(PENDING)
+  provider         String
+  providerRefundId String?
+  idempotencyKey   String       @unique
+  error            String?
+  // simulated | stripe_test | shopify_test | shopify_live
+  executionMode    String?
+  attempts         Int          @default(0)
+  lastAttemptAt    DateTime?
+  providerStatus   String?
+  // Sanitized provider response (ids and statuses only).
+  providerResponse Json?
+  reconciledAt     DateTime?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  org      Organization    @relation(fields: [orgId], references: [id])
+  order    Order           @relation(fields: [orgId, orderId], references: [orgId, id])
+  approval ApprovalRequest @relation(fields: [approvalId], references: [id])
+
+  @@unique([orgId, orderId])
+  @@index([orgId, createdAt])
+  @@map("refunds")
+}
+
+model EmailMessage {
+  id                String      @id @default(cuid())
+  orgId             String
+  ticketId          String
+  runId             String?
+  to                String
+  subject           String
+  body              String
+  provider          String
+  providerMessageId String?
+  status            EmailStatus
+  idempotencyKey    String      @unique
+  // AGENT or OPERATOR
+  kind              String      @default("AGENT")
+  from              String?
+  attempts          Int         @default(0)
+  lastError         String?
+  nextAttemptAt     DateTime?
+  sentAt            DateTime?
+  gmailThreadId     String?
+  inReplyTo         String?
+  references        String?
+  // Our RFC 5322 Message-ID: lets us find the message in the mailbox after an ambiguous send.
+  rfcMessageId      String?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @default(now()) @updatedAt
+
+  org    Organization  @relation(fields: [orgId], references: [id])
+  ticket SupportTicket @relation(fields: [ticketId], references: [id])
+  run    AgentRun?     @relation(fields: [runId], references: [id])
+
+  @@index([ticketId, createdAt])
+  @@index([status, nextAttemptAt])
+  @@map("email_messages")
+}
+
+model AuditEvent {
+  id        String    @id @default(cuid())
+  orgId     String
+  runId     String?
+  ticketId  String?
+  actorType ActorType
+  actorId   String?
+  action    String
+  data      Json      @default("{}")
+  createdAt DateTime  @default(now())
+
+  org Organization @relation(fields: [orgId], references: [id])
+
+  @@index([orgId, createdAt])
+  @@index([runId, createdAt])
+  @@map("audit_events")
+}
+
+// A person who can sign in with email + password. Memberships are User rows.
+model Account {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  name         String
+  // scrypt$N$r$p$salt$hash
+  passwordHash String
+  isDemo       Boolean   @default(false)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  memberships User[]
+  sessions    Session[]
+
+  @@map("accounts")
+}
+
+model Session {
+  id          String    @id @default(cuid())
+  // SHA-256 of the cookie value. The cookie value itself is never stored.
+  tokenHash   String    @unique
+  accountId   String
+  activeOrgId String?
+  csrfToken   String
+  userAgent   String?
+  ipAddress   String?
+  createdAt   DateTime  @default(now())
+  lastSeenAt  DateTime  @default(now())
+  expiresAt   DateTime
+  revokedAt   DateTime?
+
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, createdAt])
+  @@map("sessions")
+}
+
+// Per-organization integration credentials, encrypted at rest (AES-256-GCM).
+model OrgIntegration {
+  id              String              @id @default(cuid())
+  orgId           String
+  provider        IntegrationProvider
+  encryptedSecret String
+  // Last 4 characters only, for display.
+  secretHint      String
+  status          IntegrationStatus   @default(UNVERIFIED)
+  lastCheckedAt   DateTime?
+  lastError       String?
+  updatedById     String?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id])
+
+  @@unique([orgId, provider])
+  @@map("org_integrations")
+}
+
+// A Shopify store connected to one workspace through OAuth (expiring offline access token).
+model ShopifyStore {
+  id                    String           @id @default(cuid())
+  orgId                 String           @unique
+  shopDomain            String
+  // Set while connected: a store can be connected to at most one workspace at a time.
+  activeShopDomain      String?          @unique
+  shopName              String?
+  status                ConnectionStatus @default(PENDING)
+  scopes                String           @default("")
+  encryptedAccessToken  String?
+  encryptedRefreshToken String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  webhooksRegisteredAt  DateTime?
+  webhookError          String?
+  syncStatus            SyncStatus       @default(IDLE)
+  syncCursor            String?
+  syncProgress          Json             @default("{}")
+  syncStartedAt         DateTime?
+  lastSyncAt            DateTime?
+  // High-water mark: provider updatedAt of the newest order imported.
+  syncHighWater         DateTime?
+  lastError             String?
+  lastErrorAt           DateTime?
+  connectedAt           DateTime?
+  disconnectedAt        DateTime?
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id])
+
+  @@map("shopify_stores")
+}
+
+// A support mailbox connected through Google OAuth.
+model GmailAccount {
+  id                    String           @id @default(cuid())
+  orgId                 String           @unique
+  emailAddress          String
+  activeEmailAddress    String?          @unique
+  status                ConnectionStatus @default(PENDING)
+  scopes                String           @default("")
+  encryptedRefreshToken String?
+  encryptedAccessToken  String?
+  accessTokenExpiresAt  DateTime?
+  // Only messages with this label are ingested. Nothing is imported until one is chosen.
+  labelId               String?
+  labelName             String?
+  backfillDays          Int              @default(2)
+  historyId             String?
+  watchExpiresAt        DateTime?
+  watchError            String?
+  syncStatus            SyncStatus       @default(IDLE)
+  lastSyncAt            DateTime?
+  lastError             String?
+  lastErrorAt           DateTime?
+  ingestedCount         Int              @default(0)
+  connectedAt           DateTime?
+  disconnectedAt        DateTime?
+  createdAt             DateTime         @default(now())
+  updatedAt             DateTime         @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id])
+
+  @@map("gmail_accounts")
+}
+
+// One-time OAuth state, bound to the browser session, workspace and user that started the flow.
+model OAuthState {
+  id                String    @id @default(cuid())
+  stateHash         String    @unique
+  provider          String
+  orgId             String
+  userId            String
+  sessionId         String
+  shopDomain        String?
+  encryptedVerifier String?
+  expiresAt         DateTime
+  usedAt            DateTime?
+  createdAt         DateTime  @default(now())
+
+  @@index([expiresAt])
+  @@map("oauth_states")
+}
+
+// Every inbound webhook / push delivery, deduplicated by the provider's delivery id.
+model WebhookEvent {
+  id          String             @id @default(cuid())
+  provider    String
+  externalId  String
+  orgId       String?
+  topic       String
+  shopDomain  String?
+  payload     Json
+  status      WebhookEventStatus @default(RECEIVED)
+  attempts    Int                @default(0)
+  error       String?
+  triggeredAt DateTime?
+  receivedAt  DateTime           @default(now())
+  processedAt DateTime?
+
+  @@unique([provider, externalId])
+  @@index([status, receivedAt])
+  @@index([orgId, receivedAt])
+  @@map("webhook_events")
+}
+
+// Customer emails ingested from a connected mailbox. Contents are untrusted data.
+model InboundMessage {
+  id              String        @id @default(cuid())
+  orgId           String
+  ticketId        String?
+  gmailMessageId  String
+  gmailThreadId   String
+  rfcMessageId    String?
+  fromEmail       String
+  fromName        String?
+  subject         String
+  bodyText        String
+  receivedAt      DateTime
+  status          InboundStatus
+  ignoreReason    String?
+  // dmarc/dkim result used for identity verification
+  authResult      String?
+  attachmentCount Int           @default(0)
+  // The agent run this follow-up was handed to (null = not yet seen by an agent).
+  deliveredRunId  String?
+  createdAt       DateTime      @default(now())
+
+  org    Organization   @relation(fields: [orgId], references: [id])
+  ticket SupportTicket? @relation(fields: [ticketId], references: [id])
+
+  @@unique([orgId, gmailMessageId])
+  @@index([ticketId, receivedAt])
+  @@map("inbound_messages")
+}
+
+// Persistent AI usage per day. scope = organization id, or "server" for the server-wide total.
+model UsageDaily {
+  id           String   @id @default(cuid())
+  scope        String
+  day          String
+  aiRequests   Int      @default(0)
+  inputTokens  Int      @default(0)
+  outputTokens Int      @default(0)
+  runs         Int      @default(0)
+  updatedAt    DateTime @updatedAt
+
+  @@unique([scope, day])
+  @@map("usage_daily")
+}

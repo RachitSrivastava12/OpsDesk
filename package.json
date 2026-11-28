@@ -1,28 +1,54 @@
 {
   "name": "opsdesk",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
-  "scripts": {
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit",
-    "test:watch": "vitest",
-    "format": "prettier --write ."
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "module",
+  "version": "0.1.0",
   "private": true,
-  "workspaces": [
-    "apps/*",
-    "packages/*"
-  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "worker": "tsx src/worker.ts",
+    "mcp": "tsx src/mcp-stdio.ts",
+    "web": "vite --config frontend/vite.config.ts",
+    "build": "prisma generate && tsc --noEmit && vite build --config frontend/vite.config.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate deploy",
+    "db:seed": "tsx prisma/seed.ts",
+    "secrets:rotate": "tsx src/scripts/rotate-secrets.ts",
+    "db:migrate:status": "prisma migrate status"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "bullmq": "6.7.10",
+    "express": "5.3.0",
+    "ioredis": "6.1.0",
+    "lucide-react": "1.82.0",
+    "openai": "7.65.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "stripe": "23.2.0"
+  },
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "prettier": "^3.10.1",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
+    "@types/express": "5.0.6",
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "prisma": "7.10.1",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vite": "8.4.0",
+    "vitest": "5.1.2"
+  },
+  "allowScripts": {
+    "prisma@7.10.1": true,
+    "@prisma/engines@7.10.1": true,
+    "esbuild@0.28.2": true
   }
 }

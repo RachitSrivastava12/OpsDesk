@@ -30,6 +30,49 @@ services:
       retries: 10
     restart: unless-stopped
 
+
+  # ---- Application (optional profile; the default `docker compose up` still starts only the
+  # databases above). Start everything with:  docker compose --profile app up --build
+  migrate:
+    profiles: ["app"]
+    build: .
+    command: ["npm", "run", "db:migrate"]
+    env_file: .env
+    environment: &app-env
+      NODE_ENV: production
+      DATABASE_URL: postgresql://opsdesk:opsdesk_dev_password@postgres:5432/opsdesk
+      REDIS_URL: redis://redis:6379
+      # Local compose runs over plain HTTP; real deployments must use HTTPS and secure cookies.
+      APP_URL: ${APP_URL:-http://localhost:4000}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      ALLOW_INSECURE_LOCAL_PRODUCTION: "true"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    profiles: ["app"]
+    build: .
+    env_file: .env
+    environment: *app-env
+    ports:
+      - "127.0.0.1:4000:4000"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  worker:
+    profiles: ["app"]
+    build: .
+    command: ["npm", "run", "worker"]
+    env_file: .env
+    environment: *app-env
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    stop_grace_period: 35s
+    restart: unless-stopped
+
 volumes:
   postgres_data:
     external: true

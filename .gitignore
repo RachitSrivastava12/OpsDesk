@@ -7,3 +7,22 @@ coverage/
 .DS_Store
 *.log
 .vite/
+src/generated/
+
+# Never commit secrets, credentials, database dumps or logs
+.env*.local
+*.pem
+*.key
+*.p12
+credentials*.json
+client_secret*.json
+service-account*.json
+*.dump
+*.sql.gz
+*.backup
+/*.sql
+backups/
+dumps/
+logs/
+.claude/settings.local.json
+frontend/screenshots/
