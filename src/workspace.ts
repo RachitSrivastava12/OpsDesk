@@ -63,15 +63,23 @@ export function livePaymentsAllowed(org: Pick<Organization, 'isDemo' | 'livePaym
 }
 
 /** How a refund for this order would execute, without making any request. */
-export const PAYMENTS_COMING_SOON = 'Refund execution through Shopify or Stripe is coming soon; a teammate must refund this order manually.';
+export const PAYMENTS_COMING_SOON = 'Automated refund execution for this order is not enabled on this server; a teammate must refund it manually.';
+export const LIVE_REFUNDS_DISABLED = 'Real-money refunds are disabled on this server; a teammate must refund this order in Shopify. Only Shopify test orders can be refunded automatically.';
 
 export function refundExecutionMode(org: RefundOrg, order: RefundOrder): { mode: ExecutionMode; allowed: boolean; reason?: string } {
-  if (!config.features.payments && !org.isDemo && (order.source === 'SHOPIFY' || org.paymentProvider === 'STRIPE')) {
-    return { mode: order.source === 'SHOPIFY' ? (order.test ? 'shopify_test' : 'shopify_live') : 'stripe_test', allowed: false, reason: PAYMENTS_COMING_SOON };
+  if (order.source === 'SHOPIFY') {
+    const mode = order.test ? 'shopify_test' : 'shopify_live';
+    if (org.isDemo) return { mode, allowed: false, reason: 'Demo workspaces cannot execute Shopify refunds' };
+    if (!config.features.shopify) return { mode, allowed: false, reason: 'The Shopify integration is disabled on this server; a teammate must refund this order in Shopify.' };
+    // Test orders (development stores, bogus gateway / test mode) move no money. Shopify reports
+    // `test` and the preflight re-checks it at execution time.
+    if (order.test) return { mode: 'shopify_test', allowed: true };
+    if (!config.features.payments) return { mode, allowed: false, reason: LIVE_REFUNDS_DISABLED };
+  }
+  if (!config.features.payments && !org.isDemo && org.paymentProvider === 'STRIPE') {
+    return { mode: 'stripe_test', allowed: false, reason: PAYMENTS_COMING_SOON };
   }
   if (order.source === 'SHOPIFY') {
-    if (org.isDemo) return { mode: 'shopify_test', allowed: false, reason: 'Demo workspaces cannot execute Shopify refunds' };
-    if (order.test) return { mode: 'shopify_test', allowed: true };
     return livePaymentsAllowed(org)
       ? { mode: 'shopify_live', allowed: true }
       : {

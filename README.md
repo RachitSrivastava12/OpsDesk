@@ -14,10 +14,12 @@ fictional data and simulated providers.
 
 ## Integration status
 
-**Launch status.** Shopify and automated refund execution are **coming soon**. They are implemented
-but switched off by server flags (`FEATURE_SHOPIFY=false`, `FEATURE_PAYMENTS=false`, the defaults), and
-the API refuses them, not just the UI. Regular workspaces start empty and never receive fictional data;
-sample customers, orders and simulated refunds exist only in the public interactive demo.
+**Launch status.** Shopify is available whenever the server has app credentials
+(`SHOPIFY_API_KEY`/`SHOPIFY_API_SECRET`). `FEATURE_SHOPIFY=false` switches it off server-wide. Approved refunds of
+Shopify **test** orders (development stores) execute through Shopify. Real-money refunds and Stripe refunds
+stay off (`FEATURE_PAYMENTS=false`, `ALLOW_LIVE_PAYMENTS=false`), and the API refuses them, not just the UI.
+Regular workspaces start empty and never receive fictional data; sample customers, orders and simulated
+refunds exist only in the public interactive demo.
 
 | Component | Status |
 |---|---|
@@ -25,8 +27,9 @@ sample customers, orders and simulated refunds exist only in the public interact
 | AI, OpenRouter (server-managed) | **Available. Live-verified** end to end with Gmail. |
 | MCP tools, human approvals, audit log | **Available.** Official `@modelcontextprotocol/sdk`; every tool call, approval and state change is recorded. |
 | AI, simulated | Deterministic local engine. Always used by demo workspaces. |
-| **Shopify** (OAuth, sync, webhooks, refunds) | **Coming soon** (`FEATURE_SHOPIFY`). Implemented and mock-verified only, never run against a real store. |
-| Refund execution (Shopify `refundCreate`, Stripe test mode, live payments) | **Coming soon** (`FEATURE_PAYMENTS`). Mock-verified only. Today the agent can only *request* a refund for a person to approve and issue manually; it never tells a customer a refund happened unless it did. |
+| **Shopify** (OAuth, sync, webhooks) | **Available when configured** (development-store testing). Mock-verified; not yet verified against a real store. |
+| Shopify refunds of **test** orders (`refundCreate`) | **Available** with Shopify, after human approval. No money moves. Mock-verified only. |
+| Real-money refunds, Stripe test mode | **Off** (`FEATURE_PAYMENTS`, `ALLOW_LIVE_PAYMENTS`). The agent can only *request* the refund; a person issues it manually. OpsDesk never tells a customer a refund happened unless it did. |
 | Payments, simulated | Demo workspaces only. No money moves. |
 | AI, OpenAI | Implemented. Mock-verified only. |
 
@@ -493,7 +496,8 @@ Render dashboard. If the instance runs out of memory, lower `CHILD_MAX_OLD_SPACE
 | `ENCRYPTION_KEY` | Generated once by Render (base64 256-bit). Encrypts stored Gmail tokens. **Copy it somewhere safe, and never regenerate it** (use the rotation procedure). |
 | `NODE_ENV=production`, `HOST=0.0.0.0`, `PORT=10000`, `TRUST_PROXY=true`, `COOKIE_SECURE=true` | Render terminates TLS at its proxy. `TRUST_PROXY` trusts exactly one hop. |
 | `AI_PROVIDER=openrouter`, `OPENROUTER_MODEL` | An explicit model id. Routers such as `openrouter/auto` are refused. |
-| `FEATURE_SHOPIFY=false`, `FEATURE_PAYMENTS=false`, `PAYMENT_PROVIDER=mock`, `ALLOW_LIVE_PAYMENTS=false` | Shopify and refund execution stay disabled. |
+| `SHOPIFY_API_KEY`, `SHOPIFY_API_SECRET` (entered), `SHOPIFY_SCOPES`, `SHOPIFY_API_VERSION` | Shopify app credentials (Dev Dashboard → app → Settings). |
+| `FEATURE_SHOPIFY=true`, `FEATURE_PAYMENTS=false`, `PAYMENT_PROVIDER=mock`, `ALLOW_LIVE_PAYMENTS=false` | Shopify sync and test-order refunds on; real-money and Stripe refunds off. |
 | `CHILD_MAX_OLD_SPACE_MB=160` | Heap limit per process. |
 | `DATABASE_SCHEMA=opsdesk_app`, `QUEUE_PREFIX=opsdesk`, `ENCRYPTION_KEY_ID=k1` | |
 

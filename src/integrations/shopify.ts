@@ -246,6 +246,12 @@ export async function graphql<T>(storeId: string, query: string, variables: Reco
     }
     if (body.errors?.length) {
       const msg = body.errors.map((e) => e.message).join('; ').slice(0, 300);
+      if (/not approved to (access|use)/i.test(msg)) {
+        throw new ProviderError(
+          `Shopify has not granted this app access to protected customer data (customer name and email), which OpsDesk needs to match support emails to orders. In the Shopify Dev Dashboard open the app → Settings → Access requests → Protected customer data, select Customer data plus the Name and Email fields, and save. Shopify said: ${msg}`.slice(0, 900),
+          { code: 'ACCESS_DENIED' },
+        );
+      }
       throw new ProviderError(`Shopify GraphQL error: ${msg}`, { code: body.errors[0]?.extensions?.code });
     }
     if (!body.data) throw new ProviderError('Shopify returned no data');
@@ -363,6 +369,9 @@ export async function upsertShopifyOrder(orgId: string, o: ShopifyOrderNode): Pr
       (await tx.customer.findUnique({ where: { orgId_email: { orgId, email } } }));
     if (!customer) {
       customer = await tx.customer.create({ data: { orgId, email, name, source: 'SHOPIFY', shopifyCustomerId } });
+      // Tickets that arrived before this customer was imported are linked now, by the same exact
+      // email match used when a ticket is created (identity verification is unchanged).
+      await tx.supportTicket.updateMany({ where: { orgId, customerId: null, customerEmail: email }, data: { customerId: customer.id } });
     } else if (!customer.redactedAt && (customer.source === 'SHOPIFY' || !customer.shopifyCustomerId)) {
       customer = await tx.customer.update({ where: { id: customer.id }, data: { shopifyCustomerId: customer.shopifyCustomerId ?? shopifyCustomerId, ...(customer.source === 'SHOPIFY' ? { name } : {}) } });
     }

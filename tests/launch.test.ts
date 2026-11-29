@@ -3,6 +3,7 @@
 // by Express with an SPA fallback.
 
 import { randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { assertRuntimeConfig, config } from '../src/config.ts';
@@ -84,17 +85,17 @@ describe('real vs demo workspaces', () => {
   });
 });
 
-describe('coming soon: Shopify and automated refund execution (launch flags off)', () => {
-  it('refuses Shopify connections and payment configuration at the API, and reports them as coming soon', async () => {
+describe('server flags: Shopify off switch, payments off, development-store test refunds', () => {
+  it('refuses Shopify connections and payment configuration at the API when both flags are off', async () => {
     config.features.shopify = false;
     config.features.payments = false;
     const { c, orgId } = await regularWorkspace();
 
     const connect = await c.request('POST', '/api/integrations/shopify/connect', { body: { shop: 'my-store.myshopify.com' } });
     expect(connect.status).toBe(403);
-    expect(connect.body.error).toMatch(/coming soon/i);
+    expect(connect.body.error).toMatch(/not enabled/i);
     const callback = await fetch(`${srv.base}/api/integrations/shopify/callback?shop=my-store.myshopify.com&code=abcdefgh123&state=x&hmac=y&timestamp=${Math.floor(Date.now() / 1000)}`, { redirect: 'manual', headers: { cookie: c.cookie } });
-    expect(new URLSearchParams((callback.headers.get('location') ?? '').split('?')[1]).get('error')).toMatch(/coming soon/i);
+    expect(new URLSearchParams((callback.headers.get('location') ?? '').split('?')[1]).get('error')).toMatch(/not enabled/i);
 
     expect((await c.request('PUT', '/api/integrations/stripe', { body: { secret: 'sk_test_abcdefghijklmnop' } })).status).toBe(403);
     expect((await c.request('PATCH', '/api/workspace', { body: { paymentProvider: 'STRIPE' } })).status).toBe(403);
@@ -102,15 +103,45 @@ describe('coming soon: Shopify and automated refund execution (launch flags off)
 
     const status = (await c.request('GET', '/api/integrations/status')).body;
     expect(status.shopify.comingSoon).toBe(true);
-    expect(status.payments.comingSoon).toBe(true);
+    expect(status.payments).toMatchObject({ comingSoon: true, shopifyTestRefunds: false });
     expect((await c.request('GET', '/api/workspace')).body.server.features).toEqual({ shopify: false, payments: false });
     // Gmail stays available.
     expect((await c.request('POST', '/api/integrations/gmail/connect')).status).toBe(200);
 
-    // A real (non-demo) workspace can never execute provider refunds while payments are coming soon.
     const org = await db.organization.findUniqueOrThrow({ where: { id: orgId } });
-    expect(refundExecutionMode(org, { source: 'SHOPIFY', test: true } as never)).toMatchObject({ allowed: false, reason: expect.stringMatching(/coming soon/) });
+    expect(refundExecutionMode(org, { source: 'SHOPIFY', test: true } as never)).toMatchObject({ allowed: false, reason: expect.stringMatching(/Shopify integration is disabled/) });
     expect(refundExecutionMode({ ...org, paymentProvider: 'STRIPE' }, { source: 'SAMPLE', test: false } as never)).toMatchObject({ allowed: false });
+  });
+
+  it('with Shopify on and payments off: connects, refunds only Shopify test orders, never real money', async () => {
+    config.features.shopify = true;
+    config.features.payments = false;
+    const { c, orgId } = await regularWorkspace();
+    const status = (await c.request('GET', '/api/integrations/status')).body;
+    expect(status.shopify.comingSoon).toBe(false);
+    expect(status.payments).toMatchObject({ comingSoon: true, shopifyTestRefunds: true, livePaymentsServerAllowed: false });
+    expect((await c.request('POST', '/api/integrations/shopify/connect', { body: { shop: 'dev-store.myshopify.com' } })).status).toBe(200);
+    // Real-money refunds and Stripe stay refused.
+    expect((await c.request('PATCH', '/api/workspace', { body: { livePaymentsEnabled: true } })).status).toBe(403);
+    expect((await c.request('PUT', '/api/integrations/stripe', { body: { secret: 'sk_test_abcdefghijklmnop' } })).status).toBe(403);
+
+    const org = await db.organization.findUniqueOrThrow({ where: { id: orgId } });
+    expect(refundExecutionMode(org, { source: 'SHOPIFY', test: true } as never)).toEqual({ mode: 'shopify_test', allowed: true });
+    expect(refundExecutionMode({ ...org, livePaymentsEnabled: true }, { source: 'SHOPIFY', test: false } as never)).toMatchObject({ mode: 'shopify_live', allowed: false, reason: expect.stringMatching(/Real-money refunds are disabled/) });
+    expect(refundExecutionMode({ ...org, paymentProvider: 'STRIPE' }, { source: 'SAMPLE', test: false } as never)).toMatchObject({ allowed: false });
+    // Demo workspaces never execute Shopify refunds.
+    expect(refundExecutionMode({ ...org, isDemo: true }, { source: 'SHOPIFY', test: true } as never)).toMatchObject({ allowed: false });
+  });
+
+  it('enables Shopify by default exactly when the app credentials are configured', () => {
+    const probe = (env: Record<string, string>) =>
+      execFileSync(process.execPath, ['--input-type=module', '-e', "const { config } = await import('./src/config.ts'); process.stdout.write(String(config.features.shopify));"], {
+        env: { ...process.env, FEATURE_SHOPIFY: '', SHOPIFY_API_KEY: '', SHOPIFY_API_SECRET: '', ...env },
+        encoding: 'utf8',
+      });
+    expect(probe({})).toBe('false');
+    expect(probe({ SHOPIFY_API_KEY: 'key', SHOPIFY_API_SECRET: 'secret' })).toBe('true');
+    expect(probe({ SHOPIFY_API_KEY: 'key', SHOPIFY_API_SECRET: 'secret', FEATURE_SHOPIFY: 'false' })).toBe('false');
   });
 
   it('refuses to start with live payments allowed while payments are coming soon', () => {

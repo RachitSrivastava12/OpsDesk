@@ -57,8 +57,14 @@ export class FakeShopify {
   pageSize = 50;
   throttleNext = 0;
   failOrdersPage: number | null = null;
-  /** 'network' = throw after processing (ambiguous); '500' = 500 after processing. */
-  refundFailure: null | 'network' | '500' = null;
+  /**
+   * 'network' = throw after processing (ambiguous); '500' = 500 after processing;
+   * 'network-before' = throw before anything was created; 'concurrent' = the refund is created but
+   * Shopify answers IDEMPOTENCY_CONCURRENT_REQUEST (an earlier request with the key is in flight).
+   */
+  refundFailure: null | 'network' | '500' | 'network-before' | 'concurrent' = null;
+  /** Simulates an app without protected customer data access (Order.email / Order.customer). */
+  protectedDataDenied = false;
   refreshRejects = false;
   webhookSubscriptions: string[] = [];
   private tokenSeq = 0;
@@ -99,6 +105,9 @@ export class FakeShopify {
   private graphql(op: string, query: string, v: Record<string, any>): Response {
     switch (op) {
       case 'Orders': {
+        if (this.protectedDataDenied) {
+          return json({ data: null, errors: [{ message: 'This app is not approved to access the Customer object. See https://shopify.dev/docs/apps/launch/protected-customer-data for more details.', extensions: { code: 'ACCESS_DENIED' } }] });
+        }
         const since = /updated_at:>='([^']+)'/.exec(v.query ?? '')?.[1];
         const all = this.orders.filter((o) => !since || o.updatedAt >= since).sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
         const start = v.after ? Number(v.after.replace('cursor-', '')) : 0;
@@ -140,8 +149,13 @@ export class FakeShopify {
       }
       case 'Refund': {
         this.refundCreateCalls++;
-        const key = /@idempotent\(key: "([^"]+)"\)/.exec(query)?.[1];
+        // Like Shopify: the directive belongs on the refundCreate field, not on the operation.
+        const key = /refundCreate\(input: \$input\)\s*@idempotent\(key: "([^"]+)"\)/.exec(query)?.[1];
         if (!key) return json({ errors: [{ message: 'Idempotency key required', extensions: { code: 'BAD_REQUEST' } }] });
+        if (this.refundFailure === 'network-before') {
+          this.refundFailure = null;
+          throw new TypeError('fetch failed: connect ECONNRESET');
+        }
         const existing = this.refunds.find((r) => r.idempotencyKey === key);
         let refund = existing;
         if (!refund) {
@@ -160,6 +174,10 @@ export class FakeShopify {
         if (this.refundFailure === '500') {
           this.refundFailure = null;
           return json({ errors: 'Internal error' }, 500);
+        }
+        if (this.refundFailure === 'concurrent') {
+          this.refundFailure = null;
+          return json({ data: { refundCreate: { refund: null, userErrors: [{ field: null, message: 'This request is currently in progress, please try again.', code: 'IDEMPOTENCY_CONCURRENT_REQUEST' }] } } });
         }
         return json({ data: { refundCreate: { refund: { id: refund.id, transactions: { nodes: [{ id: `${refund.id}-tx`, status: refund.status, kind: 'REFUND' }] } }, userErrors: [] } } });
       }

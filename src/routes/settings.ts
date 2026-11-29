@@ -118,7 +118,7 @@ export function settingsRouter() {
     const chosenProvider = data.aiProvider ?? current.aiProvider;
     if (current.isDemo && chosenProvider !== 'MOCK') throw new HttpError(403, 'Demo workspaces can only use simulated AI');
     if (!config.features.payments && (data.livePaymentsEnabled === true || data.paymentProvider === 'STRIPE')) {
-      throw new HttpError(403, 'Refund execution through payment providers is coming soon and is not available yet.');
+      throw new HttpError(403, 'Real-money refunds and Stripe refunds are not enabled on this server (FEATURE_PAYMENTS).');
     }
     if (data.livePaymentsEnabled === true) {
       if (current.isDemo) throw new HttpError(403, 'Demo workspaces cannot enable live payments');
@@ -264,7 +264,7 @@ export function settingsRouter() {
     const secret = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
     if (provider === 'OPENAI' && !/^sk-[A-Za-z0-9_-]{20,}$/.test(secret)) throw new HttpError(400, 'Validation failed', ['That does not look like an OpenAI API key (sk-…)']);
     if (provider === 'OPENROUTER' && !/^sk-or-v1-[A-Za-z0-9]{20,}$/.test(secret)) throw new HttpError(400, 'Validation failed', ['That does not look like an OpenRouter API key (sk-or-v1-…)']);
-    if (provider === 'STRIPE' && !config.features.payments) throw new HttpError(403, 'Stripe refunds are coming soon and are not available yet.');
+    if (provider === 'STRIPE' && !config.features.payments) throw new HttpError(403, 'Stripe refunds are not enabled on this server (FEATURE_PAYMENTS).');
     if (provider === 'STRIPE') {
       if (secret.startsWith('sk_live_') || secret.startsWith('rk_live_')) throw new HttpError(400, 'Validation failed', ['Live Stripe keys are not accepted. Use a test-mode key (sk_test_…).']);
       if (!/^sk_test_[A-Za-z0-9]{10,}$/.test(secret)) throw new HttpError(400, 'Validation failed', ['That does not look like a Stripe test secret key (sk_test_…)']);

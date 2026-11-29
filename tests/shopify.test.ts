@@ -221,6 +221,30 @@ describe('Shopify synchronization', () => {
     expect((await db.shopifyStore.findUniqueOrThrow({ where: { id: store.id } })).status).toBe('CONNECTED');
   });
 
+  it('explains a missing protected customer data grant instead of failing with a raw GraphQL error', async () => {
+    const store = await connectStore(fx.org.id);
+    fake.protectedDataDenied = true;
+    await expect(syncShopifyStore(store.id, { full: true })).rejects.toThrow(/protected customer data/);
+    const after = await db.shopifyStore.findUniqueOrThrow({ where: { id: store.id } });
+    expect(after).toMatchObject({ syncStatus: 'FAILED', status: 'ERROR' });
+    expect(after.lastError).toMatch(/Access requests → Protected customer data/);
+    expect(after.encryptedAccessToken).not.toBeNull(); // not treated as revoked credentials
+  });
+
+  it('links a ticket that arrived before its customer was imported', async () => {
+    const { run, ticket } = await createTicketRun(fx.org.id, 'early.bird@example.com', 'Order', 'Where is order #1009?');
+    expect(ticket.customerId).toBeNull();
+    const other = await createFixture();
+    const foreign = await createTicketRun(other.org.id, 'early.bird@example.com', 'Order', 'Hello there');
+    await upsertShopifyOrder(fx.org.id, shopifyOrder(9, { email: 'early.bird@example.com', customer: { id: 'gid://shopify/Customer/909', firstName: 'Early', lastName: 'Bird', defaultEmailAddress: { emailAddress: 'early.bird@example.com' } } }));
+    const linked = await db.supportTicket.findUniqueOrThrow({ where: { id: ticket.id } });
+    expect(linked.customerId).not.toBeNull();
+    await db.agentRun.update({ where: { id: run.id }, data: { status: 'RUNNING' } });
+    expect(await executeTool({ orgId: fx.org.id, runId: run.id }, 'get_order', { orderNumber: '#1009' })).toMatchObject({ ok: true, result: { found: true, number: '1009' } });
+    // Another workspace's ticket with the same address is never linked.
+    expect((await db.supportTicket.findUniqueOrThrow({ where: { id: foreign.ticket.id } })).customerId).toBeNull();
+  });
+
   it('never lets an older version of an order overwrite a newer one (out-of-order events)', async () => {
     const newer = shopifyOrder(7, { displayFinancialStatus: 'REFUNDED', updatedAt: new Date().toISOString() });
     const older = shopifyOrder(7, { displayFinancialStatus: 'PAID', updatedAt: new Date(Date.now() - 3600_000).toISOString() });
@@ -355,6 +379,38 @@ describe('Shopify refunds (provider-aware, idempotent, reconciled)', () => {
     expect(result.status).toBe('failed');
     expect(String(result.detail.error)).toMatch(/partial refunds are not supported/);
     expect(fake.refundCreateCalls).toBe(0);
+  });
+
+  it('treats IDEMPOTENCY_CONCURRENT_REQUEST as an unknown outcome and reconciles it, never as a failure', async () => {
+    const { run } = await shopifyApproval();
+    const approval = await approveAll(run.id);
+    fake.refundFailure = 'concurrent';
+    const first = await executeApproval(fx.org.id, approval.id);
+    expect(first.status).toBe('unknown');
+    const refund = await db.refund.findFirstOrThrow({ where: { approvalId: approval.id } });
+    expect(refund.status).toBe('UNKNOWN');
+    expect((await db.approvalRequest.findUniqueOrThrow({ where: { id: approval.id } })).status).toBe('APPROVED');
+    expect(await reconcileRefund(refund.id)).toBe('succeeded');
+    expect(fake.refunds).toHaveLength(1);
+    expect(fake.refundCreateCalls).toBe(1);
+  });
+
+  it('never re-dispatches a refund from reconciliation while the emergency stop is on', async () => {
+    const { run } = await shopifyApproval();
+    const approval = await approveAll(run.id);
+    fake.refundFailure = 'network-before'; // the first request never reached Shopify
+    expect((await executeApproval(fx.org.id, approval.id)).status).toBe('unknown');
+    const refund = await db.refund.findFirstOrThrow({ where: { approvalId: approval.id } });
+    expect(fake.refunds).toHaveLength(0);
+
+    await db.organization.update({ where: { id: fx.org.id }, data: { agentPaused: true } });
+    expect(await reconcileRefund(refund.id)).toBe('unknown');
+    expect(fake.refundCreateCalls).toBe(1); // looked up, not resent
+    expect(fake.refunds).toHaveLength(0);
+
+    await db.organization.update({ where: { id: fx.org.id }, data: { agentPaused: false } });
+    expect(await reconcileRefund(refund.id)).toBe('succeeded');
+    expect(fake.refunds).toHaveLength(1);
   });
 
   it('rejects an approval whose parameters were rebound to another customer', async () => {

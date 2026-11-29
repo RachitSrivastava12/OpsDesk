@@ -333,8 +333,13 @@ function LivePaymentsCard({ ws, reload }: { ws: WorkspaceSettings; reload: () =>
     return (
       <Card title="Refund execution">
         <div className="row-between wrap" style={{ gap: 10 }}>
-          <p className="small muted">Issuing approved refunds through Shopify or Stripe is coming soon. The agent can only request refunds; you approve and issue them yourself.</p>
-          <Badge tone="info">Coming soon</Badge>
+          <p className="small muted">
+            Real-money refunds are disabled on this server.{' '}
+            {ws.server.features.shopify
+              ? <>Approved refunds of Shopify <em>test</em> orders (development stores) are issued through Shopify and move no money; refunds of real orders are requested by the agent and issued by a teammate in Shopify.</>
+              : 'The agent can only request refunds; you approve and issue them yourself.'}
+          </p>
+          <Badge>Disabled on this server</Badge>
         </div>
       </Card>
     );

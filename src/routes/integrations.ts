@@ -152,6 +152,8 @@ export async function commerceStatus(orgId: string) {
     },
     payments: {
       comingSoon: !config.features.payments,
+      // Refunds of Shopify test orders (development stores) move no money and only need Shopify.
+      shopifyTestRefunds: config.features.shopify && !org.isDemo,
       livePaymentsServerAllowed: config.payments.allowLivePayments && config.features.payments,
       livePaymentsEnabled: org.livePaymentsEnabled,
     },
@@ -159,7 +161,7 @@ export async function commerceStatus(orgId: string) {
   };
 }
 
-export const SHOPIFY_COMING_SOON = 'The Shopify integration is coming soon and is not available yet.';
+export const SHOPIFY_COMING_SOON = 'The Shopify integration is not enabled on this server.';
 
 export function integrationsRouter() {
   const r = express.Router();

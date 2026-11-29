@@ -153,14 +153,14 @@ export function shopifyPayments(storeId: string, mode: 'shopify_test' | 'shopify
       });
       const total = transactions.reduce((s, t) => s + toMinorUnits(t.amount, order.currencyCode), 0);
       if (total !== request.amountCents) throw new ProviderError('Shopify refund transactions do not add up to the approved amount');
-      let data: { refundCreate: { refund: { id: string; transactions: { nodes: { id: string; status: string; kind: string }[] } } | null; userErrors: { field?: string[]; message: string }[] } };
+      let data: { refundCreate: { refund: { id: string; transactions: { nodes: { id: string; status: string; kind: string }[] } } | null; userErrors: { field?: string[]; message: string; code?: string | null }[] } };
       try {
         data = await graphql(
           storeId,
-          `mutation Refund($input: RefundInput!) @idempotent(key: "${shopifyIdempotencyKey(request.idempotencyKey)}") {
-            refundCreate(input: $input) {
+          `mutation Refund($input: RefundInput!) {
+            refundCreate(input: $input) @idempotent(key: "${shopifyIdempotencyKey(request.idempotencyKey)}") {
               refund { id transactions(first: 10) { nodes { id status kind } } }
-              userErrors { field message }
+              userErrors { field message code }
             }
           }`,
           { input: { orderId: order.id, note: refundNote(request.refundId), notify: false, transactions } },
@@ -172,6 +172,10 @@ export function shopifyPayments(storeId: string, mode: 'shopify_test' | 'shopify
         throw error;
       }
       const r = data.refundCreate;
+      // An earlier request with this key is still being processed by Shopify: the refund may yet be
+      // created, so this is not a failure. Record it as unknown and reconcile (lookup by note) later.
+      const inFlight = r.userErrors.find((e) => e.code === 'IDEMPOTENCY_CONCURRENT_REQUEST');
+      if (inFlight) throw new ProviderError(`Shopify is still processing this refund: ${inFlight.message}`.slice(0, 300), { ambiguous: true, retryable: true });
       if (r.userErrors.length || !r.refund) throw new ProviderError(`Shopify refused the refund: ${r.userErrors.map((e) => e.message).join('; ').slice(0, 300) || 'no refund returned'}`);
       const txs = r.refund.transactions.nodes;
       return { providerRefundId: r.refund.id, status: refundOutcome(txs), providerStatus: txs.map((t) => t.status).join(','), response: { id: r.refund.id, transactions: txs } };

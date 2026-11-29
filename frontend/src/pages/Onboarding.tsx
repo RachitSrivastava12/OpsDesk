@@ -5,17 +5,31 @@ import { money } from '../lib/format.ts';
 import { navigate, setQuery, useLocation } from '../lib/router.tsx';
 import { useSession } from '../lib/session.tsx';
 import { Button, Callout, Card, cx, Field, Input, Skeleton, Switch, useToast } from '../lib/ui.tsx';
-import { GmailCard, HealthBadge, OAuthResult, useCommerceStatus } from './CommerceCards.tsx';
+import { GmailCard, HealthBadge, OAuthResult, ShopifyCard, useCommerceStatus, type CommerceStatus } from './CommerceCards.tsx';
 import { BrandMark } from './Landing.tsx';
 import { AgentFields, agentKeys, pick, PolicyFields, policyKeys, type Draft } from './SettingsForms.tsx';
 
-// Regular workspaces start empty and need no store: Shopify is coming soon. Fictional sample data
-// exists only in the separate interactive demo.
-const STEPS = ['Create a workspace', 'Connect support email', 'Refund & cancellation policies', 'Agent permissions & safety', 'Review and activate'];
-const EMAIL = 1;
-const POLICIES = 2;
-const AGENT = 3;
-const REVIEW = 4;
+// Regular workspaces start empty: customers and orders come only from a connected Shopify store
+// (when the server enables it). Fictional sample data exists only in the separate interactive demo.
+const STEPS = ['Create a workspace', 'Connect your store', 'Connect support email', 'Refund & cancellation policies', 'Agent permissions & safety', 'Review and activate'];
+const STORE = 1;
+const EMAIL = 2;
+const POLICIES = 3;
+const AGENT = 4;
+const REVIEW = 5;
+
+/** What the review step says about refunds, based on what the server and the store actually allow. */
+function refundSummary(status: CommerceStatus | undefined) {
+  const shopify = status?.shopify;
+  if (shopify?.shop && shopify.canRefund) {
+    if (status!.payments.livePaymentsServerAllowed && status!.payments.livePaymentsEnabled) return 'The agent requests a refund; after you approve it, OpsDesk issues it through Shopify (test and real-money orders).';
+    if (status!.payments.shopifyTestRefunds) return 'The agent requests a refund; after you approve it, OpsDesk issues it through Shopify for test orders only. Real-money refunds are off: you issue those in Shopify.';
+  }
+  return 'The agent can only request a refund; you approve it and issue it in your store.';
+}
+
+/** Where to resume after an OAuth redirect back into onboarding. */
+const returningStep = (search: URLSearchParams) => ((search.get('provider') ?? search.get('connected')) === 'gmail' ? EMAIL : STORE);
 
 const aiLabel = (s: WorkspaceSettings['settings']) => (s.aiProvider === 'MOCK' ? 'Simulated AI (no external calls)' : `${s.aiProvider === 'OPENROUTER' ? 'OpenRouter' : 'OpenAI'} · ${s.aiModel} (managed by OpsDesk)`);
 
@@ -37,8 +51,7 @@ export function OnboardingPage() {
   const toast = useToast();
   const creatingNew = search.get('new') === '1';
   const needsWorkspace = creatingNew || !session!.activeWorkspace;
-  const returning = search.get('connected') ?? search.get('provider');
-  const [step, setStep] = useState(needsWorkspace ? 0 : EMAIL);
+  const [step, setStep] = useState(needsWorkspace ? 0 : returningStep(search));
   const [ws, setWs] = useState<WorkspaceSettings>();
   const [draft, setDraft] = useState<Draft>();
   const [busy, setBusy] = useState(false);
@@ -46,7 +59,7 @@ export function OnboardingPage() {
   const [name, setName] = useState('');
   const isAdmin = session!.activeWorkspace?.role === 'ADMIN';
   // Only once a workspace exists (before that the API has no workspace to report on).
-  const commerce = useCommerceStatus(step === EMAIL || step === REVIEW ? 3000 : 0, step >= EMAIL && Boolean(session!.activeWorkspace));
+  const commerce = useCommerceStatus(step === STORE || step === EMAIL || step === REVIEW ? 3000 : 0, step >= STORE && Boolean(session!.activeWorkspace));
 
   const loadWorkspace = async () => {
     const w = await api<WorkspaceSettings>('/api/workspace');
@@ -77,7 +90,7 @@ export function OnboardingPage() {
       apply(s);
       setWs(undefined);
       history.replaceState(null, '', '/onboarding');
-      setStep(1);
+      setStep(STORE);
     });
   };
 
@@ -171,20 +184,42 @@ export function OnboardingPage() {
           </div>
         )}
 
+        {step === STORE && isAdmin && (
+          <div className="stack-lg">
+            <StepHeader step={STORE} title="Connect your store">
+              Connect your Shopify store so OpsDesk can import its customers and orders and keep them in sync. The agent uses them to answer order questions from the customer who wrote in.
+            </StepHeader>
+            {(search.get('provider') ?? search.get('connected')) === 'shopify' && (
+              <OAuthResult search={search} onDismiss={() => setQuery({ connected: undefined, error: undefined, provider: undefined, shop: undefined })} />
+            )}
+            {status ? <Card padded={false}><ShopifyCard status={status} isAdmin reload={commerce.reload} initialShop={search.get('shop') ?? undefined} /></Card> : <Skeleton height={120} />}
+            {status && !status.shopify.comingSoon && status.shopify.serverConfigured && !status.shopify.shop && (
+              <p className="muted small">You can skip this and connect a store later in Integrations. Without a store the workspace has no customers or orders; OpsDesk never adds sample data to it.</p>
+            )}
+            <div className="row">
+              <Button variant={status?.shopify.shop ? 'primary' : 'secondary'} onClick={() => go(EMAIL)}>
+                {status?.shopify.shop ? 'Continue' : 'Skip for now'} <ArrowRight size={14} />
+              </Button>
+            </div>
+          </div>
+        )}
+
         {step === EMAIL && isAdmin && (
           <div className="stack-lg">
             <StepHeader step={EMAIL} title="Connect your support email">
               Connect the Gmail or Google Workspace mailbox your customers write to. Only emails with the label you choose are imported.
             </StepHeader>
-            <OAuthResult search={search} onDismiss={() => setQuery({ connected: undefined, error: undefined, provider: undefined })} />
+            {(search.get('provider') ?? search.get('connected')) === 'gmail' && (
+              <OAuthResult search={search} onDismiss={() => setQuery({ connected: undefined, error: undefined, provider: undefined })} />
+            )}
             {status ? <Card padded={false}><GmailCard status={status} isAdmin reload={commerce.reload} /></Card> : <Skeleton height={120} />}
             {serverAi.length > 0 && draft && draft.aiProvider !== 'MOCK' && (
               <Callout tone="good">AI is managed by OpsDesk ({aiLabel(ws!.settings)}). You don’t need an AI account or API key.</Callout>
             )}
-            <Callout tone="info" title="Store integration coming soon">
-              Shopify order import and automated refunds are not available yet. Your workspace starts empty: customers and orders appear once supported commerce data can be imported.
-            </Callout>
             <div className="row">
+              <Button variant="ghost" icon={ArrowLeft} onClick={() => go(STORE)}>
+                Back
+              </Button>
               <Button variant={status?.gmail.labelId ? 'primary' : 'secondary'} onClick={() => go(POLICIES)}>
                 {status?.gmail.labelId ? 'Continue' : 'Skip for now'} <ArrowRight size={14} />
               </Button>
@@ -239,10 +274,10 @@ export function OnboardingPage() {
                 <dl className="dl">
                   {(
                     [
-                      ['Store', status?.shopify.shop ? <span className="row" style={{ gap: 8 }}>{status.shopify.shop} <HealthBadge health={status.shopify.health} /></span> : 'Shopify integration coming soon'],
+                      ['Store', status?.shopify.shop ? <span className="row" style={{ gap: 8 }}>{status.shopify.shop} <HealthBadge health={status.shopify.health} /></span> : status?.shopify.comingSoon || !status?.shopify.serverConfigured ? 'Not available on this server: no customers or orders are imported' : 'Not connected: connect a store in Integrations to import customers and orders'],
                       ['Support email', status?.gmail.mailbox ? <span className="row" style={{ gap: 8 }}>{status.gmail.mailbox}{status.gmail.labelName ? ` · “${status.gmail.labelName}”` : ''} <HealthBadge health={status.gmail.health} /></span> : 'Not connected: replies are recorded as simulated, not sent'],
                       ['AI', aiLabel(ws.settings)],
-                      ['Refunds', 'The agent can only request a refund; you approve it. Automated refund execution is coming soon.'],
+                      ['Refunds', refundSummary(status)],
                       ['Refund window', `${ws.settings.refundWindowDays} days`],
                       ['Automated refund limit', money(ws.settings.maxAgentRefundCents)],
                       ['Cancellation requests', ws.settings.allowCancellations ? 'Allowed (with approval)' : 'Not allowed'],

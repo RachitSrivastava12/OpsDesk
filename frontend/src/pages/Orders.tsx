@@ -53,7 +53,7 @@ export function OrdersPage() {
             <EmptyState
               icon={Package}
               title="No orders yet"
-              description="Orders will appear here once your store is connected. The Shopify integration is coming soon."
+              description="Orders are imported from your connected Shopify store and kept in sync. Connect a store in Integrations."
               action={<SampleDataButton onDone={reload} />}
             />
           ))}

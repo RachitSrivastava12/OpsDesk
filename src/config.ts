@@ -97,11 +97,14 @@ export const config = {
     dispatchGraceMs: int('DISPATCH_GRACE_MS', 10_000, 0, 3_600_000),
   },
   /**
-   * Launch feature flags. Off by default: these integrations are "coming soon" and the API refuses
-   * them (not just the UI). The code stays in place so they can be enabled later.
+   * Feature flags, enforced by the API (not just the UI).
+   * - shopify: when FEATURE_SHOPIFY is unset, Shopify is available exactly when the app credentials
+   *   are configured. FEATURE_SHOPIFY=false is a server-wide off switch.
+   * - payments: refund execution through Stripe and real-money (non-test) Shopify refunds. Refunds
+   *   of Shopify TEST orders (development stores, bogus gateway) move no money and only need Shopify.
    */
   features: {
-    shopify: bool('FEATURE_SHOPIFY', false),
+    shopify: bool('FEATURE_SHOPIFY', Boolean(process.env.SHOPIFY_API_KEY && process.env.SHOPIFY_API_SECRET)),
     payments: bool('FEATURE_PAYMENTS', false),
   },
   payments: {

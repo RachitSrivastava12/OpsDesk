@@ -1,6 +1,6 @@
 import { AiStatusPanel } from './AiStatus.tsx';
 import { CircleDollarSign, KeyRound, Plug, RefreshCw, ShoppingBag, Sparkles, Trash2, type LucideIcon } from 'lucide-react';
-import { ComingSoonBadge, GmailCard, OAuthResult, ShopifyCard, useCommerceStatus, type CommerceStatus } from './CommerceCards.tsx';
+import { UnavailableBadge, GmailCard, OAuthResult, ShopifyCard, useCommerceStatus, type CommerceStatus } from './CommerceCards.tsx';
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { api, errorText } from '../lib/api.ts';
 import { dateTime } from '../lib/format.ts';
@@ -255,21 +255,12 @@ export function IntegrationsPage() {
               </Row>
             </details>
           </Card>
-          {status.payments.comingSoon && !status.demo ? (
-            <Card title="Refunds and payments" padded={false}>
-              <Row
-                icon={CircleDollarSign}
-                name="Automated refund execution"
-                description="Coming soon: issuing approved refunds through Shopify or Stripe. Today the agent can only request a refund; a teammate approves it and issues it in your store. OpsDesk never tells a customer a refund happened unless it did."
-                badge={<ComingSoonBadge />}
-              />
-            </Card>
-          ) : (
           <Card title="Refunds and payments" padded={false}>
+            {!status.demo && !status.shopify.comingSoon && (
               <Row
                 icon={ShoppingBag}
                 name="Shopify refunds"
-                description="Refunds for Shopify orders are always issued through Shopify (never Stripe), after a human approves them. Test orders move no money."
+                description="Refunds for Shopify orders are always issued through Shopify (never Stripe), after a human approves them. Test orders (development stores) move no money."
                 badge={
                   !status.shopify.canRefund ? (
                     <Badge>Needs a connected store</Badge>
@@ -282,16 +273,31 @@ export function IntegrationsPage() {
               >
                 {status.shopify.canRefund && !(status.payments.livePaymentsEnabled && status.payments.livePaymentsServerAllowed) && (
                   <p className="muted small">
-                    Real-money refunds are off. {status.payments.livePaymentsServerAllowed ? 'An administrator can enable them in Settings → Agent.' : 'They also require the server administrator to set ALLOW_LIVE_PAYMENTS=true.'}
+                    Real-money refunds are off.{' '}
+                    {status.payments.livePaymentsServerAllowed
+                      ? 'An administrator can enable them in Settings → Agent.'
+                      : 'They are disabled on this server; refunds of real orders are requested by the agent and issued by a teammate in Shopify.'}
                   </p>
                 )}
               </Row>
+            )}
+            {(status.demo || !status.payments.comingSoon) && (
               <Row icon={CircleDollarSign} name="Simulated payments" description="Refunds of sample orders are recorded with a simulated reference. No money moves." badge={data.paymentProvider === 'MOCK' ? <Badge tone="accent">Active for sample orders</Badge> : <Badge>Available</Badge>} />
+            )}
+            {!status.payments.comingSoon && (
               <Row icon={CircleDollarSign} name="Stripe (test mode)" description="For non-Shopify orders that carry a Stripe PaymentIntent. Test keys only; live keys are refused." badge={<StatusBadgeFor state={data.stripe} />}>
                 <ProviderSection provider="stripe" state={data.stripe} encryptionConfigured={data.encryptionConfigured} isAdmin={isAdmin} reload={reload} />
               </Row>
-            </Card>
-          )}
+            )}
+            {!status.demo && status.shopify.comingSoon && status.payments.comingSoon && (
+              <Row
+                icon={CircleDollarSign}
+                name="Automated refund execution"
+                description="Not enabled on this server. The agent can only request a refund; a teammate approves it and issues it in your store. OpsDesk never tells a customer a refund happened unless it did."
+                badge={<UnavailableBadge />}
+              />
+            )}
+          </Card>
           {status.recentErrors.length > 0 && (
             <Card title="Recent integration errors">
               <ul className="stack" style={{ gap: 6 }}>

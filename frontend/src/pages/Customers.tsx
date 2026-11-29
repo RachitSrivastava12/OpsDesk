@@ -53,7 +53,7 @@ export function CustomersPage() {
           (dq ? (
             <EmptyState icon={Users} title="No customers match" description={`Nothing found for “${dq}”.`} />
           ) : (
-            <EmptyState icon={Users} title="No customers yet" description="Customer records will appear here when supported commerce data is imported. Store integration is coming soon." action={<SampleDataButton onDone={reload} />} />
+            <EmptyState icon={Users} title="No customers yet" description="Customers are imported from your connected Shopify store, together with their orders. Connect a store in Integrations." action={<SampleDataButton onDone={reload} />} />
           ))}
         {data && data.items.length > 0 && (
           <>

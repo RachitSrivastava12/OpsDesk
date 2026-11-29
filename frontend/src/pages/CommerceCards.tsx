@@ -14,7 +14,7 @@ export type Health = 'not_connected' | 'authorizing' | 'awaiting_sync' | 'syncin
 export interface CommerceStatus {
   demo: boolean;
   shopify: {
-    /** Not available on this server yet (launch flag). */
+    /** Disabled on this server (FEATURE_SHOPIFY=false, or no app credentials configured). */
     comingSoon?: boolean;
     serverConfigured: boolean;
     publicWebhooks: boolean;
@@ -53,7 +53,7 @@ export interface CommerceStatus {
     ingestedTickets: number;
     automationEnabled: boolean;
   };
-  payments: { comingSoon?: boolean; livePaymentsServerAllowed: boolean; livePaymentsEnabled: boolean };
+  payments: { comingSoon?: boolean; shopifyTestRefunds?: boolean; livePaymentsServerAllowed: boolean; livePaymentsEnabled: boolean };
   recentErrors: { provider: string; topic: string; error: string | null; at: string }[];
 }
 
@@ -114,7 +114,7 @@ const Facts = ({ items }: { items: [string, ReactNode][] }) => (
 function ServerNotConfigured({ what, vars, docs }: { what: string; vars: string; docs: string }) {
   return (
     <Callout tone="info" title={`${what} isn’t set up on this server yet`}>
-      The server administrator must register an app and set <span className="mono">{vars}</span>. See “{docs}” in the README. Until then this workspace keeps using sample data.
+      The server administrator must register an app and set <span className="mono">{vars}</span>. See “{docs}” in the README. Until then nothing is imported, and OpsDesk never fills a regular workspace with sample data.
     </Callout>
   );
 }
@@ -123,16 +123,16 @@ function ServerNotConfigured({ what, vars, docs }: { what: string; vars: string;
 
 type ShopifyCardProps = { status: CommerceStatus; isAdmin: boolean; reload: () => void; initialShop?: string };
 
-export const ComingSoonBadge = () => <Badge tone="info">Coming soon</Badge>;
+export const UnavailableBadge = () => <Badge>Not enabled</Badge>;
 
 export function ShopifyCard(props: ShopifyCardProps) {
   if (props.status.shopify.comingSoon) {
     return (
-      <Shell icon={ShoppingBag} name="Shopify" description="Import customers and orders from your store." badge={<ComingSoonBadge />}>
+      <Shell icon={ShoppingBag} name="Shopify" description="Import customers and orders from your store." badge={<UnavailableBadge />}>
         <p className="muted small">
           {props.status.demo
-            ? 'This demo uses fictional sample orders. The Shopify integration is coming soon.'
-            : 'The Shopify integration is coming soon. Until then your workspace has no customers or orders, and the agent answers from your support email and store policies only.'}
+            ? 'Demo workspaces use fictional sample orders and never connect a real store.'
+            : 'The Shopify integration is not enabled on this server. Without a store, the workspace has no customers or orders and the agent answers from your support email and store policies only.'}
         </p>
       </Shell>
     );
@@ -200,9 +200,24 @@ function ShopifyConnectCard({ status, isAdmin, reload, initialShop }: ShopifyCar
               ['Last successful sync', s.lastSyncAt ? `${relative(s.lastSyncAt)} (${dateTime(s.lastSyncAt)})` : 'Not yet'],
               ['Imported orders', String(s.importedOrders)],
               ['Capabilities', `Read orders & customers${s.canRefund ? ' · Refunds' : ''}`],
+              [
+                'Refunds',
+                !s.canRefund
+                  ? 'Not permitted: reconnect and grant order write access'
+                  : status.payments.livePaymentsServerAllowed && status.payments.livePaymentsEnabled
+                    ? 'Test and real-money orders, after approval'
+                    : status.payments.shopifyTestRefunds
+                      ? 'Test orders only, after approval (real-money refunds are off)'
+                      : 'Requested by the agent, issued manually in Shopify',
+              ],
               ['Updates', s.webhooksRegisteredAt ? 'Real-time webhooks + periodic reconciliation' : 'Periodic polling (webhooks need a public HTTPS URL)'],
             ]}
           />
+          {s.syncStatus !== 'RUNNING' && s.lastSyncAt && p.pages !== undefined && (
+            <p className="muted small">
+              Last {p.full ? 'full import' : 'sync'}: {p.created ?? 0} new · {p.updated ?? 0} updated{p.withoutEmail ? ` · ${p.withoutEmail} without a customer email skipped` : ''}
+            </p>
+          )}
           {s.syncStatus === 'RUNNING' && (
             <Callout tone="info" title="Synchronizing…">
               {p.pages ?? 0} page(s) processed · {p.created ?? 0} new · {p.updated ?? 0} updated{p.withoutEmail ? ` · ${p.withoutEmail} without a customer email skipped` : ''}
@@ -239,7 +254,7 @@ function ShopifyConnectCard({ status, isAdmin, reload, initialShop }: ShopifyCar
           {isAdmin ? (
             <form className="row wrap" onSubmit={connect} style={{ alignItems: 'flex-end' }}>
               <div className="grow" style={{ minWidth: 220 }}>
-                <Field label="Store address" htmlFor="shop-domain" hint="Your myshopify.com address. You’ll approve access on Shopify.">
+                <Field label="Store address" htmlFor="shop-domain" hint="Your myshopify.com address. You’ll approve access on Shopify. For testing, use a development store: refunds of its test orders move no money.">
                   <Input id="shop-domain" placeholder="your-store.myshopify.com" value={shop} onChange={(e) => setShop(e.target.value)} autoComplete="off" spellCheck={false} />
                 </Field>
               </div>

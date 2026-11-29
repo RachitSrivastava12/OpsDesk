@@ -196,7 +196,11 @@ async function waitForSettle(refundId: string, timeoutMs = 8_000) {
   return null;
 }
 
-async function ensureRefund(approval: ApprovalWithRun, order: Order & { refund: Refund | null }, amountCents: number, currency: string, provider: PaymentProvider, depth = 0): Promise<Outcome> {
+/**
+ * `allowDispatch: false` (emergency stop / AGENT_ENABLED=false during background reconciliation)
+ * still asks the provider what happened to an earlier request, but never sends a new one.
+ */
+async function ensureRefund(approval: ApprovalWithRun, order: Order & { refund: Refund | null }, amountCents: number, currency: string, provider: PaymentProvider, depth = 0, allowDispatch = true): Promise<Outcome> {
   const duplicate = { kind: 'failed' as const, error: 'A refund already exists for this order (duplicate refund prevented)' };
   let row = order.refund;
   if (row && row.approvalId !== approval.id) return duplicate;
@@ -235,7 +239,7 @@ async function ensureRefund(approval: ApprovalWithRun, order: Order & { refund: 
       if (row.status === 'SUBMITTING' && Date.now() - (row.lastAttemptAt?.getTime() ?? 0) < 60_000) {
         // Another executor is mid-request: wait for its outcome rather than dispatching again.
         const settled = depth < 2 ? await waitForSettle(row.id) : null;
-        return settled ? ensureRefund(approval, { ...order, refund: settled }, amountCents, currency, provider, depth + 1) : { kind: 'unknown', info: info(row) };
+        return settled ? ensureRefund(approval, { ...order, refund: settled }, amountCents, currency, provider, depth + 1, allowDispatch) : { kind: 'unknown', info: info(row) };
       }
       const found = await lookup(provider, request);
       if (found === 'ambiguous') {
@@ -251,6 +255,7 @@ async function ensureRefund(approval: ApprovalWithRun, order: Order & { refund: 
       break;
   }
 
+  if (!allowDispatch) return { kind: 'unknown', info: info(row) };
   if (row.attempts >= MAX_DISPATCH_ATTEMPTS) return { kind: 'failed', error: `Refund could not be submitted after ${row.attempts} attempts` };
   if (provider.preflight && row.status === 'PENDING') {
     try {
@@ -268,7 +273,7 @@ async function ensureRefund(approval: ApprovalWithRun, order: Order & { refund: 
   });
   if (claimed.count === 0) {
     const settled = depth < 2 ? await waitForSettle(row.id) : null;
-    return settled ? ensureRefund(approval, { ...order, refund: settled }, amountCents, currency, provider, depth + 1) : { kind: 'unknown', info: info(row) };
+    return settled ? ensureRefund(approval, { ...order, refund: settled }, amountCents, currency, provider, depth + 1, allowDispatch) : { kind: 'unknown', info: info(row) };
   }
   try {
     return await record(row, await provider.refund(request));
@@ -316,7 +321,9 @@ export async function reconcileRefund(refundId: string): Promise<'succeeded' | '
     await db.refund.update({ where: { id: refund.id }, data: { error: errorMessage(error), reconciledAt: new Date() } });
     return 'unknown';
   }
-  const outcome = await ensureRefund(approval, refund.order, refund.amountCents, refund.currency, provider).catch((error: unknown) => {
+  // The emergency stop and the global kill switch also hold back re-dispatch from reconciliation.
+  const allowDispatch = config.agentEnabled && !org.agentPaused;
+  const outcome = await ensureRefund(approval, refund.order, refund.amountCents, refund.currency, provider, 0, allowDispatch).catch((error: unknown) => {
     log.warn('Refund reconciliation attempt failed', { refundId, error: errorMessage(error) });
     return { kind: 'unknown' as const, info: {} };
   });
