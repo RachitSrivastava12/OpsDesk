@@ -5,7 +5,7 @@ import { money } from '../lib/format.ts';
 import { navigate, setQuery, useLocation } from '../lib/router.tsx';
 import { useSession } from '../lib/session.tsx';
 import { Button, Callout, Card, cx, Field, Input, Skeleton, Switch, useToast } from '../lib/ui.tsx';
-import { GmailCard, HealthBadge, OAuthResult, ShopifyCard, useCommerceStatus, type CommerceStatus } from './CommerceCards.tsx';
+import { GmailCard, HealthBadge, ingestionSummary, OAuthResult, ShopifyCard, useCommerceStatus, type CommerceStatus } from './CommerceCards.tsx';
 import { BrandMark } from './Landing.tsx';
 import { AgentFields, agentKeys, pick, PolicyFields, policyKeys, type Draft } from './SettingsForms.tsx';
 
@@ -207,7 +207,7 @@ export function OnboardingPage() {
         {step === EMAIL && isAdmin && (
           <div className="stack-lg">
             <StepHeader step={EMAIL} title="Connect your support email">
-              Connect the Gmail or Google Workspace mailbox your customers write to. Only emails with the label you choose are imported.
+              Connect the Gmail or Google Workspace mailbox your customers write to. Then choose what OpsDesk imports: every incoming email (best for a dedicated support address) or only emails with a Gmail label (for personal or shared mailboxes).
             </StepHeader>
             {(search.get('provider') ?? search.get('connected')) === 'gmail' && (
               <OAuthResult search={search} onDismiss={() => setQuery({ connected: undefined, error: undefined, provider: undefined })} />
@@ -220,8 +220,8 @@ export function OnboardingPage() {
               <Button variant="ghost" icon={ArrowLeft} onClick={() => go(STORE)}>
                 Back
               </Button>
-              <Button variant={status?.gmail.labelId ? 'primary' : 'secondary'} onClick={() => go(POLICIES)}>
-                {status?.gmail.labelId ? 'Continue' : 'Skip for now'} <ArrowRight size={14} />
+              <Button variant={status?.gmail.ingestionConfigured ? 'primary' : 'secondary'} onClick={() => go(POLICIES)}>
+                {status?.gmail.ingestionConfigured ? 'Continue' : 'Skip for now'} <ArrowRight size={14} />
               </Button>
             </div>
           </div>
@@ -275,7 +275,7 @@ export function OnboardingPage() {
                   {(
                     [
                       ['Store', status?.shopify.shop ? <span className="row" style={{ gap: 8 }}>{status.shopify.shop} <HealthBadge health={status.shopify.health} /></span> : status?.shopify.comingSoon || !status?.shopify.serverConfigured ? 'Not available on this server: no customers or orders are imported' : 'Not connected: connect a store in Integrations to import customers and orders'],
-                      ['Support email', status?.gmail.mailbox ? <span className="row" style={{ gap: 8 }}>{status.gmail.mailbox}{status.gmail.labelName ? ` · “${status.gmail.labelName}”` : ''} <HealthBadge health={status.gmail.health} /></span> : 'Not connected: replies are recorded as simulated, not sent'],
+                      ['Support email', status?.gmail.mailbox ? <span className="row" style={{ gap: 8 }}>{status.gmail.mailbox} · {ingestionSummary(status.gmail)} <HealthBadge health={status.gmail.health} /></span> : 'Not connected: replies are recorded as simulated, not sent'],
                       ['AI', aiLabel(ws.settings)],
                       ['Refunds', refundSummary(status)],
                       ['Refund window', `${ws.settings.refundWindowDays} days`],
@@ -292,7 +292,7 @@ export function OnboardingPage() {
                 </dl>
               </div>
             </div>
-            {status?.gmail.labelId && (
+            {status?.gmail.ingestionConfigured && (
               <Card>
                 <Switch
                   checked={status.gmail.automationEnabled}
@@ -306,6 +306,7 @@ export function OnboardingPage() {
                 />
                 <p className="muted small" style={{ marginTop: 8 }}>
                   When off, new emails become tickets and wait for a teammate to start the agent. You can change this any time in Integrations.
+                  {status.gmail.ingestionMode === 'ALL_INBOX' && ' This mailbox imports all incoming email, so when on, the agent replies automatically to anyone who writes to it (automated mail is skipped).'}
                 </p>
               </Card>
             )}

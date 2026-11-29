@@ -2,6 +2,15 @@
 // token refresh, bounded initial sync, incremental sync with history ids (with recovery from expired
 // cursors), optional Pub/Sub push, and message parsing.
 //
+// Two ingestion modes, chosen per workspace:
+// - LABEL (default; every pre-existing mailbox): only messages carrying the chosen Gmail label.
+// - ALL_INBOX: every incoming inbox message, for dedicated support mailboxes. Only active after an
+//   administrator confirmed the mailbox-wide access warning. Applies stricter filtering (Gmail
+//   promotions/social/forums categories, bulk-mail headers, notification senders) because nobody
+//   pre-filtered the mail.
+// Both modes honour `importFrom`: mail Gmail received before ingestion was activated is never
+// turned into a ticket, so enabling a mode cannot flood the agent with historical email.
+//
 // Email content is untrusted: it is parsed defensively, size-bounded, HTML is reduced to text, and
 // attachments are never downloaded. Automated mail (auto-replies, bounces, lists) and OpsDesk's own
 // outgoing messages are never turned into tickets, preventing reply loops.
@@ -9,7 +18,8 @@
 import { createHash, createPublicKey, createVerify, randomBytes } from 'node:crypto';
 import { audit } from '../audit.ts';
 import { config } from '../config.ts';
-import { db, type GmailAccount } from '../db.ts';
+import { db, type GmailAccount, type Prisma } from '../db.ts';
+import type { GmailIngestionMode } from '../generated/prisma/enums.ts';
 import { errorMessage, log } from '../log.ts';
 import { decryptSecret, encryptSecret } from '../secrets.ts';
 import { backoffMs, ProviderError, providerRequest, sleep } from './http.ts';
@@ -202,6 +212,37 @@ export async function listLabels(accountId: string) {
     .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'user' ? -1 : 1));
 }
 
+// ---- Ingestion mode ----------------------------------------------------------------------------
+
+/** All-incoming mode may import at most this much history (default: none, only new mail). */
+export const ALL_INBOX_MAX_BACKFILL_DAYS = 7;
+/** Tolerates clock skew between Gmail's receipt time and this server when activating "from now on". */
+export const IMPORT_FROM_GRACE_MS = 2 * 60_000;
+
+type IngestionFields = Pick<GmailAccount, 'ingestionMode' | 'labelId' | 'ingestionConfirmedAt'>;
+
+/** Prisma filter for mailboxes whose ingestion is fully configured (label chosen, or all-incoming confirmed). */
+export const ingestionConfiguredWhere = {
+  OR: [
+    { ingestionMode: 'LABEL', labelId: { not: null } },
+    { ingestionMode: 'ALL_INBOX', ingestionConfirmedAt: { not: null } },
+  ],
+} satisfies Prisma.GmailAccountWhereInput;
+
+export function ingestionConfigured(a: IngestionFields | null | undefined): boolean {
+  if (!a) return false;
+  return a.ingestionMode === 'ALL_INBOX' ? Boolean(a.ingestionConfirmedAt) : Boolean(a.labelId);
+}
+
+/** The Gmail label id that scopes list/history/watch calls, or null when nothing may be imported. */
+export function ingestionLabelId(a: IngestionFields): string | null {
+  if (!ingestionConfigured(a)) return null;
+  return a.ingestionMode === 'ALL_INBOX' ? 'INBOX' : a.labelId;
+}
+
+/** Search terms that keep the all-incoming scan to genuine incoming mail (defence in depth: every message is filtered again after fetching). */
+const ALL_INBOX_QUERY = '-in:spam -in:trash -in:drafts -in:sent -in:chats -from:me -category:promotions -category:social -category:forums';
+
 // ---- Message parsing ---------------------------------------------------------------------------
 
 export interface GmailPart {
@@ -328,7 +369,16 @@ export interface ParsedEmail {
   ignoreReason: string | null;
 }
 
-export function parseGmailMessage(msg: GmailMessage, mailbox: string, ownMessageIds: Set<string> = new Set()): ParsedEmail {
+const AUTO_REPLY_SUBJECT = /^\s*(auto(matic)?[ -]?(reply|response|answer)|out of (the )?office|ooo\b|away from (the )?office|abwesenheit|r[ée]ponse automatique|respuesta autom[aá]tica)/i;
+const BOUNCE_SUBJECT = /^\s*(undeliverable|undelivered mail|delivery status notification|delivery (has )?failed|mail delivery (failed|subsystem)|returned mail|failure notice|non-?delivery)/i;
+const NO_REPLY_SENDER = /^(no-?reply|do-?not-?reply|donotreply|notifications?|bounces?|mailer)([+._-][^@]*)?@/;
+/** Additional automated senders filtered in all-incoming mode (nobody pre-selected this mail). */
+const AUTOMATED_SENDER = /^(alerts?|news(letters?)?|marketing|promo(tions?)?|updates?|notify|digest|info-?mail)([+._-][^@]*)?@/;
+const BULK_HEADERS = ['Feedback-ID', 'X-Campaign', 'X-CampaignID', 'X-Mailchimp-Campaign', 'X-MC-User', 'X-Newsletter', 'X-SG-EID', 'X-Mailgun-Tag', 'List-Post', 'List-Help'];
+const NEWSLETTER_CATEGORIES = ['CATEGORY_PROMOTIONS', 'CATEGORY_SOCIAL', 'CATEGORY_FORUMS'];
+
+export function parseGmailMessage(msg: GmailMessage, mailbox: string, ownMessageIds: Set<string> = new Set(), opts: { mode?: GmailIngestionMode } = {}): ParsedEmail {
+  const allInbox = opts.mode === 'ALL_INBOX';
   const p = msg.payload;
   const from = parseAddress(header(p, 'From'));
   const subject = (header(p, 'Subject') ?? '(no subject)').replace(/[\r\n]+/g, ' ').trim().slice(0, 200) || '(no subject)';
@@ -340,18 +390,33 @@ export function parseGmailMessage(msg: GmailMessage, mailbox: string, ownMessage
   const labels = new Set(msg.labelIds ?? []);
   const lower = (n: string) => (header(p, n) ?? '').toLowerCase();
 
+  const self = new Set([mailbox.toLowerCase(), config.email.from.toLowerCase()].filter(Boolean));
+  const sender = parseAddress(header(p, 'Sender'));
+
   let ignoreReason: string | null = null;
   if (!from) ignoreReason = 'unparseable sender';
-  else if (labels.has('SENT') || labels.has('DRAFT')) ignoreReason = 'sent by this mailbox';
   else if (labels.has('SPAM') || labels.has('TRASH')) ignoreReason = 'spam or trash';
-  else if (from.email === mailbox.toLowerCase() || from.email === config.email.from.toLowerCase()) ignoreReason = 'sent by this mailbox';
+  else if (labels.has('DRAFT')) ignoreReason = 'draft';
+  else if (labels.has('SENT')) ignoreReason = 'sent by this mailbox';
+  else if (self.has(from.email) || (sender && self.has(sender.email))) ignoreReason = 'sent by this mailbox';
   else if (header(p, 'X-OpsDesk-Message') || (rfcMessageId && ownMessageIds.has(rfcMessageId))) ignoreReason = 'OpsDesk outgoing message';
+  else if (allInbox && !labels.has('INBOX')) ignoreReason = 'not in the inbox';
   else if (lower('Auto-Submitted') && lower('Auto-Submitted') !== 'no') ignoreReason = 'automated message (Auto-Submitted)';
   else if (/^(bulk|junk|list|auto_reply)$/.test(lower('Precedence'))) ignoreReason = 'bulk or automated message';
-  else if (header(p, 'X-Autoreply') || header(p, 'X-Autorespond') || /^(oof|autoreply)/.test(lower('X-Auto-Response-Suppress'))) ignoreReason = 'auto-reply';
+  else if (header(p, 'X-Autoreply') || header(p, 'X-Autorespond') || /^(oof|autoreply)/.test(lower('X-Auto-Response-Suppress')) || AUTO_REPLY_SUBJECT.test(subject)) ignoreReason = 'auto-reply';
   else if (header(p, 'List-Id') || header(p, 'List-Unsubscribe')) ignoreReason = 'mailing list or newsletter';
-  else if (/multipart\/report/.test(lower('Content-Type')) || /^(mailer-daemon|postmaster)@/.test(from.email) || header(p, 'Return-Path')?.trim() === '<>') ignoreReason = 'delivery notification';
-  else if (/^(no-?reply|do-?not-?reply|notifications?)@/.test(from.email)) ignoreReason = 'no-reply sender';
+  else if (
+    /multipart\/report/.test(lower('Content-Type')) ||
+    /^(mailer-daemon|postmaster)@/.test(from.email) ||
+    header(p, 'Return-Path')?.trim() === '<>' ||
+    header(p, 'X-Failed-Recipients') ||
+    BOUNCE_SUBJECT.test(subject)
+  )
+    ignoreReason = 'delivery notification';
+  else if (NO_REPLY_SENDER.test(from.email)) ignoreReason = 'no-reply sender';
+  else if (allInbox && NEWSLETTER_CATEGORIES.some((c) => labels.has(c))) ignoreReason = 'newsletter or promotion (Gmail category)';
+  else if (allInbox && BULK_HEADERS.some((h) => header(p, h))) ignoreReason = 'bulk or marketing email';
+  else if (allInbox && AUTOMATED_SENDER.test(from.email)) ignoreReason = 'automated notification sender';
   else if (!bodyText) ignoreReason = 'empty message';
 
   return {
@@ -373,18 +438,26 @@ export function parseGmailMessage(msg: GmailMessage, mailbox: string, ownMessage
 type Ingest = (account: GmailAccount, message: GmailMessage) => Promise<'created' | 'appended' | 'ignored' | 'duplicate'>;
 
 /**
- * Initial bounded sync (only the chosen label, only the last N days, at most M messages) followed by
- * incremental sync from the stored history id. An expired/invalid history id (404) triggers a
- * bounded rescan from the last successful sync; ingestion is idempotent so overlap is harmless.
+ * Initial bounded sync (only the configured scope: the chosen label, or the inbox in all-incoming
+ * mode; only since `importFrom` / the last N days; at most M messages) followed by incremental sync
+ * from the stored history id. An expired/invalid history id (404) triggers a bounded rescan from the
+ * last successful sync; ingestion is idempotent so overlap is harmless.
  */
 export async function syncGmailAccount(accountId: string, ingest: Ingest) {
   const now = new Date();
   const claimed = await db.gmailAccount.updateMany({
-    where: { id: accountId, status: { in: ['CONNECTED', 'ERROR'] }, labelId: { not: null }, OR: [{ syncStatus: { not: 'RUNNING' } }, { updatedAt: { lt: new Date(now.getTime() - 10 * 60_000) } }] },
+    where: {
+      id: accountId,
+      status: { in: ['CONNECTED', 'ERROR'] },
+      AND: [ingestionConfiguredWhere, { OR: [{ syncStatus: { not: 'RUNNING' } }, { updatedAt: { lt: new Date(now.getTime() - 10 * 60_000) } }] }],
+    },
     data: { syncStatus: 'RUNNING' },
   });
   if (!claimed.count) return { skipped: true as const };
   let account = await db.gmailAccount.findUniqueOrThrow({ where: { id: accountId } });
+  const scopeLabel = ingestionLabelId(account)!;
+  const allInbox = account.ingestionMode === 'ALL_INBOX';
+  const notBefore = (d: Date) => (account.importFrom && d < account.importFrom ? account.importFrom : d);
   const counts = { created: 0, appended: 0, ignored: 0, duplicate: 0 };
   const take = async (ids: string[]) => {
     for (const id of ids) {
@@ -400,7 +473,8 @@ export async function syncGmailAccount(accountId: string, ingest: Ingest) {
     const ids: string[] = [];
     let pageToken: string | undefined;
     do {
-      const q = new URLSearchParams({ labelIds: account.labelId!, q: `after:${Math.floor(since.getTime() / 1000)}`, maxResults: '100', ...(pageToken ? { pageToken } : {}) });
+      const after = `after:${Math.floor(notBefore(since).getTime() / 1000)}`;
+      const q = new URLSearchParams({ labelIds: scopeLabel, q: allInbox ? `${after} ${ALL_INBOX_QUERY}` : after, maxResults: '100', ...(pageToken ? { pageToken } : {}) });
       const r = await gmailApi<{ messages?: { id: string }[]; nextPageToken?: string }>(accountId, `/messages?${q}`);
       ids.push(...(r.messages ?? []).map((m) => m.id));
       pageToken = r.nextPageToken;
@@ -419,7 +493,7 @@ export async function syncGmailAccount(accountId: string, ingest: Ingest) {
       let latest = account.historyId;
       try {
         do {
-          const q = new URLSearchParams({ startHistoryId: account.historyId, historyTypes: 'messageAdded', labelId: account.labelId!, maxResults: '200', ...(pageToken ? { pageToken } : {}) });
+          const q = new URLSearchParams({ startHistoryId: account.historyId, historyTypes: 'messageAdded', labelId: scopeLabel, maxResults: '200', ...(pageToken ? { pageToken } : {}) });
           const r = await gmailApi<{ history?: { messagesAdded?: { message: { id: string } }[] }[]; historyId?: string; nextPageToken?: string }>(accountId, `/history?${q}`);
           const ids = [...new Set((r.history ?? []).flatMap((h) => (h.messagesAdded ?? []).map((m) => m.message.id)))];
           await take(ids);
@@ -455,11 +529,13 @@ export async function syncGmailAccount(accountId: string, ingest: Ingest) {
 
 export async function startWatch(accountId: string) {
   const account = await db.gmailAccount.findUniqueOrThrow({ where: { id: accountId } });
-  if (!config.google.pubsubTopic || !account.labelId) return null;
+  const label = ingestionLabelId(account);
+  if (!config.google.pubsubTopic || !label) return null;
   try {
+    // Scoped to the same label the sync reads (INBOX in all-incoming mode). A new watch replaces the previous one.
     const r = await gmailApi<{ historyId: string; expiration: string }>(accountId, '/watch', {
       method: 'POST',
-      body: { topicName: config.google.pubsubTopic, labelIds: [account.labelId], labelFilterBehavior: 'INCLUDE' },
+      body: { topicName: config.google.pubsubTopic, labelIds: [label], labelFilterBehavior: 'INCLUDE' },
     });
     await db.gmailAccount.update({ where: { id: accountId }, data: { watchExpiresAt: new Date(Number(r.expiration)), watchError: null } });
     return r;

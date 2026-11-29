@@ -1,5 +1,10 @@
 // Turns Gmail messages into support tickets. Idempotent by (workspace, Gmail message id), so
-// overlapping syncs, push + poll races and history resets never create duplicate tickets.
+// overlapping syncs, push + poll races, history resets and ingestion-mode switches never create
+// duplicate tickets.
+//
+// Loop protection, in layers: automated/bulk/bounce/own mail is filtered by the parser; a sender is
+// capped per day; and a thread that keeps receiving mail in quick succession (e.g. two auto-responders
+// answering each other through OpsDesk) is handed to a human instead of starting more agent runs.
 
 import { audit } from './audit.ts';
 import { db, Prisma, type GmailAccount } from './db.ts';
@@ -9,12 +14,17 @@ import { log } from './log.ts';
 import { createTicket, startRunForTicket } from './tickets.ts';
 
 const MAX_TICKETS_PER_SENDER_DAY = 20;
+/** Inbound messages in one thread within an hour after which the agent stops replying automatically. */
+export const MAX_THREAD_MESSAGES_PER_HOUR = 5;
 
 export async function ingestGmailMessage(account: GmailAccount, msg: GmailMessage): Promise<'created' | 'appended' | 'ignored' | 'duplicate'> {
   const orgId = account.orgId;
   if (await db.inboundMessage.findUnique({ where: { orgId_gmailMessageId: { orgId, gmailMessageId: msg.id } } })) return 'duplicate';
   const own = await db.emailMessage.findMany({ where: { orgId, rfcMessageId: { not: null } }, select: { rfcMessageId: true }, orderBy: { createdAt: 'desc' }, take: 500 });
-  const parsed = parseGmailMessage(msg, account.emailAddress, new Set(own.map((e) => e.rfcMessageId!)));
+  const parsed = parseGmailMessage(msg, account.emailAddress, new Set(own.map((e) => e.rfcMessageId!)), { mode: account.ingestionMode });
+  // Historical-mail guard: mail received before ingestion was activated is never processed (and not
+  // recorded, so a deliberate later backfill is still possible).
+  if (account.importFrom && parsed.receivedAt < account.importFrom) return 'ignored';
   const base = {
     orgId,
     gmailMessageId: msg.id,
@@ -55,6 +65,8 @@ export async function ingestGmailMessage(account: GmailAccount, msg: GmailMessag
 
   if (existing) {
     const body = stripQuoted(parsed.bodyText);
+    const threadRecent = await db.inboundMessage.count({ where: { orgId, gmailThreadId: msg.threadId, status: { not: 'IGNORED' }, createdAt: { gt: new Date(Date.now() - 3_600_000) } } });
+    const loopSuspected = threadRecent >= MAX_THREAD_MESSAGES_PER_HOUR;
     const created = await db.$transaction(async (tx) => {
       try {
         await tx.inboundMessage.create({ data: { ...base, ticketId: existing.id, bodyText: body, status: 'APPENDED' } });
@@ -69,14 +81,19 @@ export async function ingestGmailMessage(account: GmailAccount, msg: GmailMessag
         where: { id: existing.id },
         data: {
           lastInboundAt: parsed.receivedAt,
-          ...(existing.status === 'RESOLVED' || existing.status === 'NEEDS_ATTENTION' || existing.status === 'WAITING_CUSTOMER' ? { status: 'OPEN' } : {}),
+          ...(loopSuspected ? { status: 'NEEDS_ATTENTION' } : existing.status === 'RESOLVED' || existing.status === 'NEEDS_ATTENTION' || existing.status === 'WAITING_CUSTOMER' ? { status: 'OPEN' } : {}),
           ...(downgrade ? { identity: 'UNVERIFIED', identityNote: 'A follow-up in this thread failed sender verification' } : {}),
         },
       });
       await audit({ orgId, ticketId: existing.id, actorType: 'CUSTOMER', actorId: from.email, action: 'ticket.follow_up_received', data: { gmailMessageId: msg.id, verified: parsed.auth.verified } }, tx);
+      if (loopSuspected) {
+        await audit({ orgId, ticketId: existing.id, actorType: 'SYSTEM', action: 'ticket.reply_loop_suspected', data: { gmailThreadId: msg.threadId, messagesLastHour: threadRecent + 1 } }, tx);
+      }
       return true;
     });
     if (!created) return 'duplicate';
+    // Possible auto-reply loop: keep the message for a human, but do not let the agent answer again.
+    if (loopSuspected) return 'appended';
     // An active run sees the follow-up at its next step; otherwise start a new run if automation is on.
     if (org.emailAutomationEnabled) {
       await startRunForTicket(org, existing.id, { type: 'SYSTEM', id: 'gmail' }).catch((error: unknown) => {

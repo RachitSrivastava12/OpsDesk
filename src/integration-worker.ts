@@ -10,7 +10,7 @@ import { config } from './config.ts';
 import { db } from './db.ts';
 import { enqueueJob, type JobData } from './jobs.ts';
 import { ingestGmailMessage } from './inbound.ts';
-import { startWatch, syncGmailAccount } from './integrations/gmail.ts';
+import { ingestionConfiguredWhere, startWatch, syncGmailAccount } from './integrations/gmail.ts';
 import { processShopifyWebhook, syncShopifyStore } from './integrations/shopify.ts';
 import { log } from './log.ts';
 import { processEmail } from './outbox.ts';
@@ -57,8 +57,9 @@ export async function sweepDueWork(now = new Date()) {
   });
   for (const e of events) counts.webhooks += Number(await enqueueJob({ kind: 'webhook', eventId: e.id }));
 
+  // Mailboxes poll only once their ingestion scope is configured (label chosen, or all-incoming confirmed).
   const mailboxes = await db.gmailAccount.findMany({
-    where: { status: { in: ['CONNECTED', 'ERROR'] }, labelId: { not: null }, OR: [{ lastSyncAt: null }, { lastSyncAt: { lt: ago(config.google.pollIntervalMs) } }] },
+    where: { status: { in: ['CONNECTED', 'ERROR'] }, AND: [ingestionConfiguredWhere, { OR: [{ lastSyncAt: null }, { lastSyncAt: { lt: ago(config.google.pollIntervalMs) } }] }] },
     select: { id: true, watchExpiresAt: true },
     take: 500,
   });
@@ -66,7 +67,7 @@ export async function sweepDueWork(now = new Date()) {
   if (config.google.pubsubTopic) {
     // Watches expire after 7 days; renew daily.
     const expiring = await db.gmailAccount.findMany({
-      where: { status: 'CONNECTED', labelId: { not: null }, OR: [{ watchExpiresAt: null }, { watchExpiresAt: { lt: new Date(now.getTime() + 6 * 86_400_000) } }] },
+      where: { status: 'CONNECTED', AND: [ingestionConfiguredWhere, { OR: [{ watchExpiresAt: null }, { watchExpiresAt: { lt: new Date(now.getTime() + 6 * 86_400_000) } }] }] },
       select: { id: true },
       take: 100,
     });

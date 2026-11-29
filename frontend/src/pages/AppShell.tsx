@@ -103,9 +103,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   // The shell must never crash on an unexpected response: it hosts the page-level error boundary.
   const wsAi = settings.data?.settings?.aiProvider;
   const wsPay = settings.data?.settings?.paymentProvider;
-  const commerce = useQuery<{ shopify: { status: string | null }; gmail: { status: string | null; labelId: string | null } }>('/api/integrations/status', { poll: 60_000 });
+  const commerce = useQuery<{ shopify: { status: string | null }; gmail: { status: string | null; ingestionConfigured?: boolean } }>('/api/integrations/status', { poll: 60_000 });
   const storeReal = commerce.data?.shopify.status === 'CONNECTED' || commerce.data?.shopify.status === 'ERROR';
-  const mailReal = (commerce.data?.gmail.status === 'CONNECTED' || commerce.data?.gmail.status === 'ERROR') && Boolean(commerce.data?.gmail.labelId);
+  const mailReal = (commerce.data?.gmail.status === 'CONNECTED' || commerce.data?.gmail.status === 'ERROR') && Boolean(commerce.data?.gmail.ingestionConfigured);
   const isDemoWs = Boolean(session?.activeWorkspace?.isDemo);
   // Regular workspaces have no sample data and no simulated refunds: only AI and email can be "simulated".
   const simulated = Boolean(wsAi && wsPay && commerce.data) && (wsAi === 'MOCK' || !mailReal || (isDemoWs && !storeReal && wsPay === 'MOCK'));

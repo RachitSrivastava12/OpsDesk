@@ -2,12 +2,14 @@
 // Every state shown here comes from the server; nothing is reported as connected unless the
 // workspace actually completed authorization (and, for "Operational", a successful sync).
 
-import { Inbox, Link2, Mail, RefreshCw, ShoppingBag, Trash2, type LucideIcon } from 'lucide-react';
+import { Inbox, Link2, Mail, RefreshCw, ShieldAlert, ShoppingBag, Tag, Trash2, type LucideIcon } from 'lucide-react';
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { api, errorText } from '../lib/api.ts';
 import { dateTime, relative } from '../lib/format.ts';
 import { useQuery } from '../lib/hooks.ts';
 import { Badge, Button, Callout, ConfirmDialog, Field, Input, Select, Switch, useToast } from '../lib/ui.tsx';
+
+export type IngestionMode = 'LABEL' | 'ALL_INBOX';
 
 export type Health = 'not_connected' | 'authorizing' | 'awaiting_sync' | 'syncing' | 'operational' | 'degraded' | 'disconnected';
 
@@ -40,6 +42,14 @@ export interface CommerceStatus {
     health: Health;
     status: string | null;
     mailbox: string | null;
+    /** LABEL: only mail with the chosen label. ALL_INBOX: every incoming inbox email (confirmed by an admin). */
+    ingestionMode: IngestionMode;
+    /** True once something is imported: a label is chosen, or all-incoming mode was confirmed. */
+    ingestionConfigured: boolean;
+    ingestionConfirmedAt: string | null;
+    /** Mail Gmail received before this is never processed. */
+    importFrom: string | null;
+    allInboxMaxBackfillDays: number;
     labelId: string | null;
     labelName: string | null;
     backfillDays: number;
@@ -283,21 +293,60 @@ function ShopifyConnectCard({ status, isAdmin, reload, initialShop }: ShopifyCar
 
 // ---- Gmail ----------------------------------------------------------------------------------------
 
-function LabelPicker({ status, reload }: { status: CommerceStatus['gmail']; reload: () => void }) {
+/** One-line description of what the mailbox imports, for status rows. */
+export function ingestionSummary(g: CommerceStatus['gmail']) {
+  if (!g.ingestionConfigured) return 'Nothing yet: choose which emails to import';
+  if (g.ingestionMode === 'ALL_INBOX') return `All incoming emails${g.importFrom ? ` received since ${dateTime(g.importFrom)}` : ''}`;
+  return `Only emails labelled “${g.labelName ?? g.labelId}”`;
+}
+
+const MODES: { value: IngestionMode; icon: LucideIcon; title: string; body: string }[] = [
+  {
+    value: 'ALL_INBOX',
+    icon: Inbox,
+    title: 'All incoming emails',
+    body: 'For a dedicated support address (e.g. support@yourstore.com). No labels or filters needed. Spam, newsletters, notifications, bounces and auto-replies are skipped.',
+  },
+  {
+    value: 'LABEL',
+    icon: Tag,
+    title: 'Only emails with a Gmail label',
+    body: 'For personal or shared mailboxes. You apply a label (e.g. “Support”), usually with a Gmail filter, and only those emails are imported.',
+  },
+];
+
+function IngestionSettings({ status, reload, onCancel }: { status: CommerceStatus['gmail']; reload: () => void; onCancel?: () => void }) {
   const toast = useToast();
-  const labels = useQuery<{ labels: { id: string; name: string; type: string }[] }>('/api/integrations/gmail/labels');
+  const [mode, setMode] = useState<IngestionMode>(status.ingestionMode);
+  const labels = useQuery<{ labels: { id: string; name: string; type: string }[] }>(mode === 'LABEL' ? '/api/integrations/gmail/labels' : null);
   const [labelId, setLabelId] = useState(status.labelId ?? '');
-  const [days, setDays] = useState(String(status.backfillDays));
+  const [days, setDays] = useState(String(status.ingestionMode === 'ALL_INBOX' || !status.ingestionConfigured ? Math.min(status.backfillDays, status.allInboxMaxBackfillDays) : status.backfillDays));
+  const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
+  const allInboxActive = status.ingestionMode === 'ALL_INBOX' && status.ingestionConfigured;
+  const needsConfirmation = mode === 'ALL_INBOX' && !allInboxActive;
   useEffect(() => {
     if (!labelId && labels.data?.labels.length) setLabelId(labels.data.labels.find((l) => /support|help|customer/i.test(l.name))?.id ?? '');
   }, [labels.data, labelId]);
+  const choose = (m: IngestionMode) => {
+    setMode(m);
+    setAcknowledged(false);
+    // Entering all-incoming mode defaults to "only new emails" so historical mail is never processed by accident.
+    if (m === 'ALL_INBOX' && !allInboxActive) setDays('0');
+  };
+  // The whole inbox is imported through the confirmed all-incoming mode, not as a "label".
+  const labelOptions = (labels.data?.labels ?? []).filter((l) => l.id !== 'INBOX' || status.labelId === 'INBOX');
   const save = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     try {
-      await api('/api/integrations/gmail/settings', { method: 'PUT', body: { labelId, backfillDays: Number(days) } });
-      toast({ tone: 'good', title: 'Ingestion settings saved', description: 'OpsDesk is importing matching emails now.' });
+      const body = mode === 'LABEL' ? { mode, labelId, backfillDays: Number(days) } : { mode, backfillDays: Number(days), ...(needsConfirmation ? { confirmAllInbox: acknowledged } : {}) };
+      await api('/api/integrations/gmail/settings', { method: 'PUT', body });
+      toast({
+        tone: 'good',
+        title: mode === 'ALL_INBOX' ? 'All incoming emails mode is on' : 'Ingestion settings saved',
+        description: Number(days) === 0 ? 'OpsDesk imports emails that arrive from now on.' : 'OpsDesk is importing matching emails now.',
+      });
       reload();
     } catch (err) {
       toast({ tone: 'bad', title: 'Could not save', description: errorText(err) });
@@ -305,33 +354,79 @@ function LabelPicker({ status, reload }: { status: CommerceStatus['gmail']; relo
       setBusy(false);
     }
   };
-  if (labels.error) return <Callout tone="bad">{labels.error}</Callout>;
+  const maxDays = mode === 'ALL_INBOX' ? status.allInboxMaxBackfillDays : 30;
   return (
-    <form onSubmit={save} className="stack" style={{ gap: 10 }}>
+    <form onSubmit={save} className="stack" style={{ gap: 12 }}>
+      <div className="field-label">Which emails should OpsDesk import?</div>
+      <div className="choice-grid" role="radiogroup" aria-label="Email ingestion mode">
+        {MODES.map((m) => (
+          <button key={m.value} type="button" role="radio" aria-checked={mode === m.value} className={`choice${mode === m.value ? ' selected' : ''}`} onClick={() => choose(m.value)}>
+            <span className="choice-title">
+              <m.icon size={15} aria-hidden /> {m.title}
+            </span>
+            <p>{m.body}</p>
+          </button>
+        ))}
+      </div>
       <div className="grid-2">
-        <Field label="Import emails with this label" htmlFor="gmail-label" hint="Use a dedicated label (e.g. “Support”) with a Gmail filter, so personal mail is never imported.">
-          <Select id="gmail-label" value={labelId} onChange={(e) => setLabelId(e.target.value)} disabled={labels.loading}>
-            <option value="">{labels.loading ? 'Loading labels…' : 'Choose a label'}</option>
-            {labels.data?.labels.map((l) => (
-              <option key={l.id} value={l.id}>
-                {l.type === 'system' ? `${l.name} (entire inbox)` : l.name}
-              </option>
-            ))}
-          </Select>
-        </Field>
-        <Field label="Import recent history" htmlFor="gmail-days" hint="Only emails newer than this are imported on first sync (max 50).">
+        {mode === 'LABEL' &&
+          (labels.error ? (
+            <Callout tone="bad">{labels.error}</Callout>
+          ) : (
+            <Field label="Import emails with this label" htmlFor="gmail-label" hint="Use a dedicated label (e.g. “Support”) with a Gmail filter, so personal mail is never imported.">
+              <Select id="gmail-label" value={labelId} onChange={(e) => setLabelId(e.target.value)} disabled={labels.loading}>
+                <option value="">{labels.loading ? 'Loading labels…' : 'Choose a label'}</option>
+                {labelOptions.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          ))}
+        <Field
+          label="Emails already in the mailbox"
+          htmlFor="gmail-days"
+          hint={mode === 'ALL_INBOX' ? 'Recommended: only new emails. Older mail may already have been answered by your team.' : 'Only emails newer than this are imported on first sync (max 50).'}
+        >
           <Select id="gmail-days" value={days} onChange={(e) => setDays(e.target.value)}>
-            <option value="0">None: only new emails</option>
-            <option value="1">Last 24 hours</option>
-            <option value="2">Last 2 days</option>
-            <option value="7">Last 7 days</option>
+            <option value="0">Only new emails, from now on</option>
+            <option value="1">Also the last 24 hours</option>
+            <option value="2">Also the last 2 days</option>
+            {maxDays >= 7 && <option value="7">Also the last 7 days</option>}
           </Select>
         </Field>
       </div>
-      <div>
-        <Button type="submit" variant="primary" loading={busy} disabled={!labelId}>
-          {status.labelId ? 'Save ingestion settings' : 'Start importing'}
+      {needsConfirmation && (
+        <Callout tone="warn" title="Before you turn this on">
+          <ul className="stack" style={{ gap: 4, margin: '4px 0 10px', paddingLeft: 18 }}>
+            <li>The agent gets access to <strong>every incoming email</strong> in {status.mailbox ?? 'this mailbox'}, not just labelled ones. Use this only for a mailbox dedicated to customer support.</li>
+            <li>
+              {status.automationEnabled ? (
+                <>
+                  Automation is <strong>on</strong>: the agent will <strong>reply automatically</strong> to customers who write to this address.
+                </>
+              ) : (
+                <>Automation is off: emails become tickets and wait for a teammate. If you turn automation on, the agent replies automatically.</>
+              )}
+            </li>
+            <li>Refunds and cancellations still need a teammate’s approval, and senders must pass Gmail’s verification before the agent requests one.</li>
+          </ul>
+          <label className="row small" style={{ gap: 8, alignItems: 'flex-start' }}>
+            <input type="checkbox" checked={acknowledged} onChange={(e) => setAcknowledged(e.target.checked)} style={{ marginTop: 2 }} />
+            <span>I understand that OpsDesk will read all incoming email in this mailbox and may reply automatically.</span>
+          </label>
+        </Callout>
+      )}
+      <div className="row">
+        <Button type="submit" variant="primary" icon={needsConfirmation ? ShieldAlert : undefined} loading={busy} disabled={(mode === 'LABEL' && !labelId) || (needsConfirmation && !acknowledged)}>
+          {needsConfirmation ? 'Activate all incoming emails' : status.ingestionConfigured ? 'Save ingestion settings' : 'Start importing'}
         </Button>
+        {onCancel && (
+          <Button type="button" variant="ghost" onClick={onCancel}>
+            Cancel
+          </Button>
+        )}
       </div>
     </form>
   );
@@ -404,11 +499,11 @@ export function GmailCard({ status, isAdmin, reload }: { status: CommerceStatus;
           <Facts
             items={[
               ['Mailbox', <span className="mono">{g.mailbox}</span>],
-              ['Imports', g.labelName ? `Label “${g.labelName}”` : 'Nothing yet: choose a label'],
+              ['Imports', ingestionSummary(g)],
               ['Last check', g.lastSyncAt ? `${relative(g.lastSyncAt)} (${dateTime(g.lastSyncAt)})` : 'Not yet'],
               ['Tickets from email', String(g.ingestedTickets)],
               ['New mail detection', g.pushConfigured && g.watchExpiresAt && !g.watchError ? 'Push notifications (Pub/Sub) + polling' : 'Polling every minute'],
-              ['Capabilities', 'Read support emails · Send replies (Gmail accepts them; delivery is not confirmed)'],
+              ['Capabilities', `${g.ingestionConfigured && g.ingestionMode === 'ALL_INBOX' ? 'Read all incoming email' : 'Read support emails'} · Send replies (Gmail accepts them; delivery is not confirmed)`],
             ]}
           />
           {(g.status === 'ERROR' || g.syncStatus === 'FAILED') && (
@@ -417,8 +512,13 @@ export function GmailCard({ status, isAdmin, reload }: { status: CommerceStatus;
             </Callout>
           )}
           {g.watchError && <p className="muted small">{g.watchError}</p>}
-          {isAdmin && (!g.labelId || editing) && <LabelPicker status={g} reload={() => (setEditing(false), reload())} />}
-          {isAdmin && g.labelId && (
+          {g.ingestionConfigured && g.ingestionMode === 'ALL_INBOX' && !editing && (
+            <p className="muted small">
+              All incoming emails are imported{g.automationEnabled ? ' and answered by the agent automatically' : ''}. Spam, drafts, sent mail, newsletters, notifications, bounces and auto-replies are skipped.
+            </p>
+          )}
+          {isAdmin && (!g.ingestionConfigured || editing) && <IngestionSettings status={g} reload={() => (setEditing(false), reload())} onCancel={editing ? () => setEditing(false) : undefined} />}
+          {isAdmin && g.ingestionConfigured && (
             <div className="row-between wrap" style={{ gap: 10 }}>
               <Switch checked={g.automationEnabled} onChange={setAutomation} disabled={busy === 'auto'} label="Let the agent answer new emails automatically" />
               <div className="row wrap">
@@ -427,7 +527,7 @@ export function GmailCard({ status, isAdmin, reload }: { status: CommerceStatus;
                 </Button>
                 {!editing && (
                   <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>
-                    Change label
+                    Change what’s imported
                   </Button>
                 )}
                 <Button size="sm" variant="ghost" icon={Trash2} onClick={() => setConfirm(true)}>
@@ -451,7 +551,7 @@ export function GmailCard({ status, isAdmin, reload }: { status: CommerceStatus;
                   {g.status ? 'Reconnect Gmail' : 'Connect Gmail'}
                 </Button>
               </div>
-              <p className="muted small">OpsDesk asks for permission to read and send email. After connecting, you choose which label to import; nothing is imported before that.</p>
+              <p className="muted small">OpsDesk asks for permission to read and send email. After connecting, you choose what to import (all incoming email or one label); nothing is imported before that.</p>
             </div>
           ) : (
             <p className="muted small">Ask a workspace administrator to connect the support mailbox.</p>
@@ -481,7 +581,7 @@ export function OAuthResult({ search, onDismiss }: { search: URLSearchParams; on
   const name = provider === 'gmail' ? 'Gmail' : provider === 'shopify' ? 'Shopify' : 'The integration';
   return (
     <Callout tone={error ? 'bad' : 'good'} title={error ? `${name} was not connected` : `${name} authorized`}>
-      <span role="status">{error ?? (provider === 'gmail' ? 'Now choose which label OpsDesk should import.' : 'The first synchronization is running. You can keep using OpsDesk meanwhile.')}</span>{' '}
+      <span role="status">{error ?? (provider === 'gmail' ? 'Now choose which emails OpsDesk should import.' : 'The first synchronization is running. You can keep using OpsDesk meanwhile.')}</span>{' '}
       <button type="button" className="link" onClick={onDismiss}>
         Dismiss
       </button>

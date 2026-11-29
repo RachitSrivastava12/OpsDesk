@@ -23,7 +23,7 @@ refunds exist only in the public interactive demo.
 
 | Component | Status |
 |---|---|
-| **Gmail** (OAuth, ingestion, sending) | **Available. Live-verified** with a real Gmail mailbox: a customer email became a ticket, the agent replied through the outbox, and the reply arrived in the sender's inbox, threaded. Google OAuth (PKCE S256, scopes `gmail.readonly` + `gmail.send`), label-scoped sync with `history.list`, optional Pub/Sub push, durable outbox with threading headers. |
+| **Gmail** (OAuth, ingestion, sending) | **Available. Live-verified** with a real Gmail mailbox: a customer email became a ticket, the agent replied through the outbox, and the reply arrived in the sender's inbox, threaded. Google OAuth (PKCE S256, scopes `gmail.readonly` + `gmail.send`), two ingestion modes (all incoming email, or one Gmail label) with `history.list`, optional Pub/Sub push, durable outbox with threading headers. |
 | AI, OpenRouter (server-managed) | **Available. Live-verified** end to end with Gmail. |
 | MCP tools, human approvals, audit log | **Available.** Official `@modelcontextprotocol/sdk`; every tool call, approval and state change is recorded. |
 | AI, simulated | Deterministic local engine. Always used by demo workspaces. |
@@ -79,7 +79,8 @@ It never reports an integration as connected just because the server has app cre
 
 ### Agent workflow
 
-1. A ticket arrives: a Gmail message in the chosen label, the public intake endpoint, or **New ticket**.
+1. A ticket arrives: an incoming Gmail message (all incoming email, or only the chosen label; see
+   [Gmail ingestion modes](#gmail-ingestion-modes)), the public intake endpoint, or **New ticket**.
    The ticket records its **source** and **identity**:
    - **Verified email:** Gmail's own `Authentication-Results` reports DMARC pass, aligned with the From domain.
    - **Verified by team:** a member created or verified it.
@@ -352,9 +353,50 @@ the customer's name and email. Order records remain for accounting.
 3. Create an OAuth client of type **Web application**, with the authorized redirect URI
    `{APP_URL}/api/integrations/gmail/callback`. Put its values in `GOOGLE_CLIENT_ID` and
    `GOOGLE_CLIENT_SECRET`.
-4. In Gmail, create a label (e.g. **Support**) and a filter that applies it to customer mail.
-5. In OpsDesk, go to **Integrations → Gmail**: connect, choose the label and how much recent history to
-   import, then turn on automation.
+4. In OpsDesk, go to **Integrations → Gmail**, connect, and choose an ingestion mode (below) and how much
+   mail already in the mailbox to import (default for all-incoming mode: none). Then turn on automation.
+5. Label mode only: in Gmail, create a label (e.g. **Support**) and a filter that applies it to customer
+   mail.
+
+#### Gmail ingestion modes
+
+Chosen per workspace in onboarding or **Integrations → Gmail → Change what's imported**, and stored on the
+mailbox (`gmail_accounts.ingestionMode`).
+
+| | **All incoming emails** (`ALL_INBOX`) | **Only emails with a Gmail label** (`LABEL`) |
+|---|---|---|
+| Meant for | A dedicated support address (e.g. `support@yourstore.com`) | Personal or shared mailboxes |
+| Imports | Every message that arrives in the inbox. No labels, filters, keywords or mention of OpsDesk needed | Only messages carrying the chosen label |
+| Gmail scope used | `INBOX` for the initial scan, `history.list` and `users.watch` | The chosen label |
+| Activation | An administrator must confirm a warning that the agent gets access to all incoming mail and may reply automatically. The API refuses activation without `confirmAllInbox: true`. Recorded as `integration.gmail_all_inbox_confirmed` in the audit log | Choosing a label |
+| History | Default **only new emails from activation onward**; at most 7 days | 0–30 days (the UI offers up to 7) |
+
+Both modes skip spam, trash, drafts, sent mail, mail from the mailbox itself, OpsDesk's own outgoing
+messages, `Auto-Submitted`/`Precedence: bulk` mail, auto-replies (headers or subjects like "Automatic
+reply" or "Out of office"), mailing lists (`List-Id`/`List-Unsubscribe`), bounces and delivery failures
+(`multipart/report`, `mailer-daemon`, `X-Failed-Recipients`, "Undeliverable"), and no-reply senders.
+All-incoming mode also skips mail outside the inbox, Gmail's Promotions/Social/Forums categories,
+bulk-mail headers (`Feedback-ID`, campaign headers, `List-Post`) and notification senders (`alerts@`,
+`newsletter@`, …).
+
+Safeguards:
+- **Historical mail.** Activating a mode or changing its scope takes a fresh history cursor and sets
+  `importFrom` (activation time minus the chosen history, with a 2-minute clock-skew allowance). Mail
+  Gmail received before it is never turned into a ticket, including during expired-cursor rescans.
+- **Duplicates.** Ingestion stays idempotent by Gmail message id, so switching modes, overlapping history
+  windows, push + poll races and rescans never create a second ticket.
+- **Reply loops.** On top of the filters, a sender is capped at 20 messages a day, and a thread
+  that receives more than 5 messages within an hour is handed to a teammate (ticket set to *Needs
+  attention*, `ticket.reply_loop_suspected` in the audit log) instead of starting another agent run.
+  OpsDesk's own replies carry `Auto-Submitted: auto-replied`.
+- **Unchanged:** thread matching, DMARC-based sender verification (unverified senders never get refund
+  requests), approval for every refund, tenant isolation (one workspace per mailbox).
+- Switching from all-incoming back to label mode needs no confirmation. Entering all-incoming mode again
+  needs a new one. Reconnecting a *different* mailbox resets it to label mode with nothing selected, so
+  all-incoming access never carries over to a mailbox nobody confirmed it for.
+- Existing workspaces were migrated without changes (`20261129000000_gmail_ingestion_mode` only adds
+  columns, defaulting to `LABEL`). A mailbox that already used `INBOX` as its label keeps working.
+  New configurations import the whole inbox only through the confirmed all-incoming mode.
 
 **Optional push (Pub/Sub).** Without it, OpsDesk polls every `GMAIL_POLL_INTERVAL_MS`.
 1. Create a topic and grant `gmail-api-push@system.gserviceaccount.com` the Pub/Sub Publisher role on it.
@@ -481,8 +523,9 @@ Render dashboard. If the instance runs out of memory, lower `CHILD_MAX_OLD_SPACE
    *Testing* mode, add each mailbox you will connect as a test user.
 7. Open `https://<your-service>.onrender.com/ready`. It should return
    `{"status":"ready","checks":{"database":true,"redis":true}}`.
-8. Register, create a workspace, connect Gmail, choose the support label and turn on automation. Then
-   send a test email from a *different* address that your Gmail filter labels.
+8. Register, create a workspace, connect Gmail, choose **All incoming emails** (dedicated support
+   address) or a support label, and turn on automation. Then send a test email from a *different*
+   address (in label mode, one your Gmail filter labels).
 
 ### Environment variables (all set by `render.yaml` unless marked "entered")
 
@@ -523,7 +566,7 @@ separate services, and move migrations to a `preDeployCommand` (`npm run db:migr
 - **Business owner flow:**
   1. Register and create a workspace.
   2. **Connect my store** (Shopify).
-  3. Connect the support Gmail and choose a label.
+  3. Connect the support Gmail and choose what to import: all incoming email, or one label.
   4. Set refund and cancellation policies.
   5. Set agent permissions and safety limits.
   6. Review and **activate automation**.
@@ -558,13 +601,14 @@ are unchanged. `PATCH /api/workspace` also accepts `livePaymentsEnabled` and `em
 npm run typecheck && npm test && npm run build && npm run db:migrate:status
 ```
 
-137 tests run against real PostgreSQL (schema `opsdesk_test`) and Redis (DB 1). **Every external API is
+174 tests run against real PostgreSQL (schema `opsdesk_test`) and Redis (DB 1). **Every external API is
 faked in memory** (`tests/fakes.ts`): Shopify Admin and OAuth, Google OAuth and Gmail, OpenAI, Stripe. No
 test makes a network call or moves money.
 
 | File | Covers |
 |---|---|
 | `tests/shopify.test.ts` | SSRF domain validation, OAuth HMAC, state and session binding, replay, wrong shop, missing scopes, cross-workspace store conflicts, token refresh and revocation, paginated and throttled sync, resume from cursor, idempotent and out-of-order upserts, webhook HMAC, dedupe and minimization, uninstall and redaction, Shopify refunds (exactly once under concurrency, ambiguous network → UNKNOWN → reconciled without a second refund, live refunds refused, partial refunds and balance changes rejected, rebinding to another customer rejected), isolation |
+| `tests/gmail-ingestion.test.ts` | Both ingestion modes: non-destructive migration defaults, label mode unchanged, confirmation required (admin only, server-enforced), all-incoming import without labels and exclusion of spam/trash/drafts/sent/self/newsletters/promotions/bulk/notifications/bounces/auto-replies, historical-mail cutoff (incl. expired-cursor rescans), bounded history, switching both ways without duplicates, thread matching across a switch, reply-loop breaker, polling/watch/Pub/Sub scope, reconnecting a different mailbox |
 | `tests/gmail.test.ts` | OAuth with PKCE and scopes, label gating, refresh and revocation, HTML/MIME parsing, attachments not read, loop and auto-reply filtering, DMARC identity incl. forged headers, bounded initial and incremental sync, expired history recovery, concurrent dedupe, follow-ups into active runs, spoofed sender denied refunds, outbox threading headers, ambiguous sends reconciled by Message-ID, rate-limit backoff, emergency-stop hold, header injection, simulated delivery, disconnect |
 | `tests/security.test.ts` | Identity gating and operator verification, stale and policy-invalid approvals, delimiter neutralization, prompt-injected tool abuse, one reply per phase, AI quotas and usage, concurrency deferral, queue cap, ambiguous Stripe outcomes and reconciliation, definitive failures, AAD and key rotation, token redaction, live-payment authorization, minor-unit money |
 | `tests/sweep.test.ts` | Recovery sweep after worker or Redis loss |
@@ -590,7 +634,10 @@ test makes a network call or moves money.
   restocking items.
 - Customers are imported from orders (only customers who have ordered). Orders without a customer email
   are skipped, because there is no identity to support.
-- Gmail ingestion requires choosing a label. Attachments are counted but never downloaded. Email bodies
+- Gmail ingestion requires choosing a mode (all incoming email, confirmed by an admin, or one label).
+  All-incoming filtering is heuristic: unusual automated mail can still become a ticket (it is never
+  answered more than 5 times an hour per thread). Send-as aliases are not treated as the mailbox itself
+  unless Gmail marks the message as sent. Attachments are counted but never downloaded. Email bodies
   are capped at 20,000 characters.
 - One Shopify store and one mailbox per workspace.
 - Disconnecting Shopify deletes OpsDesk's tokens. Fully revoking access also requires uninstalling the

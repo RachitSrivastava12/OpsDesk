@@ -618,6 +618,11 @@ model ShopifyStore {
   @@map("shopify_stores")
 }
 
+enum GmailIngestionMode {
+  LABEL
+  ALL_INBOX
+}
+
 // A support mailbox connected through Google OAuth.
 model GmailAccount {
   id                    String           @id @default(cuid())
@@ -629,10 +634,19 @@ model GmailAccount {
   encryptedRefreshToken String?
   encryptedAccessToken  String?
   accessTokenExpiresAt  DateTime?
-  // Only messages with this label are ingested. Nothing is imported until one is chosen.
+  // Which incoming mail is ingested. LABEL (default, and what every pre-existing mailbox uses):
+  // only messages with labelId; nothing is imported until a label is chosen. ALL_INBOX: every
+  // incoming inbox message (for dedicated support mailboxes); only active once an administrator
+  // confirmed the mailbox-wide access warning (ingestionConfirmedAt).
+  ingestionMode         GmailIngestionMode @default(LABEL)
   labelId               String?
   labelName             String?
   backfillDays          Int              @default(2)
+  ingestionConfirmedAt  DateTime?
+  ingestionConfirmedBy  String?
+  // Historical-mail guard: messages Gmail received before this instant are never turned into
+  // tickets (set when ingestion is activated or its scope changes; null = legacy, no guard).
+  importFrom            DateTime?
   historyId             String?
   watchExpiresAt        DateTime?
   watchError            String?

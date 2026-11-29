@@ -18,6 +18,7 @@ import { config } from '../config.ts';
 import { db, Prisma } from '../db.ts';
 import { enqueueJob } from '../jobs.ts';
 import {
+  ALL_INBOX_MAX_BACKFILL_DAYS,
   exchangeGmailCode,
   getProfile,
   gmailAccessToken,
@@ -25,6 +26,8 @@ import {
   gmailConfigured,
   gmailTokenData,
   grantedAllScopes,
+  IMPORT_FROM_GRACE_MS,
+  ingestionConfigured,
   listLabels,
   pkcePair,
   revokeGoogleToken,
@@ -134,9 +137,15 @@ export async function commerceStatus(orgId: string) {
     gmail: {
       serverConfigured: gmailConfigured(),
       pushConfigured: Boolean(config.google.pubsubTopic),
-      health: health(gmail?.status, gmail?.syncStatus, gmail?.labelId ? gmail.lastSyncAt : null),
+      health: health(gmail?.status, gmail?.syncStatus, ingestionConfigured(gmail) ? gmail!.lastSyncAt : null),
       status: gmail?.status ?? null,
       mailbox: gmail && gmail.status !== 'DISCONNECTED' ? gmail.emailAddress : null,
+      ingestionMode: gmail?.ingestionMode ?? 'LABEL',
+      /** True once something will be imported: a label is chosen, or all-incoming mode was confirmed. */
+      ingestionConfigured: ingestionConfigured(gmail),
+      ingestionConfirmedAt: iso(gmail?.ingestionConfirmedAt),
+      importFrom: iso(gmail?.importFrom),
+      allInboxMaxBackfillDays: ALL_INBOX_MAX_BACKFILL_DAYS,
       labelId: gmail?.labelId ?? null,
       labelName: gmail?.labelName ?? null,
       backfillDays: gmail?.backfillDays ?? 2,
@@ -247,7 +256,12 @@ export function integrationsRouter() {
       const account = await db.gmailAccount.upsert({
         where: { orgId: state.orgId },
         create: { orgId: state.orgId, emailAddress: mailbox, status: 'PENDING' },
-        update: { emailAddress: mailbox, ...(same ? {} : { labelId: null, labelName: null, historyId: null, lastSyncAt: null, watchExpiresAt: null }) },
+        // A different mailbox starts unconfigured in label mode: all-incoming access is never carried
+        // over to a mailbox the administrator did not confirm it for.
+        update: {
+          emailAddress: mailbox,
+          ...(same ? {} : { ingestionMode: 'LABEL', ingestionConfirmedAt: null, ingestionConfirmedBy: null, importFrom: null, labelId: null, labelName: null, historyId: null, lastSyncAt: null, watchExpiresAt: null }),
+        },
       });
       try {
         await db.gmailAccount.update({
@@ -258,7 +272,7 @@ export function integrationsRouter() {
         if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new Error('This mailbox is already connected to another OpsDesk workspace.');
         throw error;
       }
-      if (same && account.labelId) {
+      if (same && ingestionConfigured(account)) {
         await startWatch(account.id);
         await enqueueJob({ kind: 'gmail-sync', accountId: account.id });
       }
@@ -342,27 +356,79 @@ export function integrationsRouter() {
     }
   });
 
+  /**
+   * Ingestion settings. Body: { mode?: 'LABEL' | 'ALL_INBOX', labelId?, backfillDays?, confirmAllInbox? }.
+   * - LABEL: `labelId` is required. Omitting `mode` with a `labelId` means LABEL (older clients).
+   * - ALL_INBOX: switching into it requires `confirmAllInbox: true` (server-enforced acknowledgement
+   *   that the agent reads all incoming mail and may reply automatically). History is limited to
+   *   ALL_INBOX_MAX_BACKFILL_DAYS and defaults to none (only mail arriving from activation onward).
+   * Changing the scope resets the cursor and sets `importFrom`, so no older mail is processed.
+   */
   api.put('/integrations/gmail/settings', requireAdmin, async (req: AuthedRequest, res) => {
     const account = await db.gmailAccount.findUnique({ where: { orgId: req.user!.orgId } });
     if (!account || (account.status !== 'CONNECTED' && account.status !== 'ERROR')) throw new HttpError(409, 'Connect Gmail first');
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const errors = Object.keys(body).filter((k) => !['labelId', 'backfillDays'].includes(k)).map((k) => `unexpected field "${k}"`);
-    const labelId = typeof body.labelId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(body.labelId) ? body.labelId : null;
-    if (!labelId) errors.push('"labelId" must be a Gmail label id');
-    const backfillDays = body.backfillDays === undefined ? account.backfillDays : body.backfillDays;
-    if (typeof backfillDays !== 'number' || !Number.isInteger(backfillDays) || backfillDays < 0 || backfillDays > 30) errors.push('"backfillDays" must be 0-30');
+    const errors = Object.keys(body).filter((k) => !['mode', 'labelId', 'backfillDays', 'confirmAllInbox'].includes(k)).map((k) => `unexpected field "${k}"`);
+    if (body.mode !== undefined && body.mode !== 'LABEL' && body.mode !== 'ALL_INBOX') errors.push('"mode" must be "LABEL" or "ALL_INBOX"');
+    if (body.confirmAllInbox !== undefined && typeof body.confirmAllInbox !== 'boolean') errors.push('"confirmAllInbox" must be a boolean');
+    const mode = (body.mode as 'LABEL' | 'ALL_INBOX' | undefined) ?? (body.labelId !== undefined ? 'LABEL' : account.ingestionMode);
+    const enteringAllInbox = mode === 'ALL_INBOX' && !(account.ingestionMode === 'ALL_INBOX' && account.ingestionConfirmedAt);
+
+    let labelId: string | null = null;
+    if (mode === 'LABEL') {
+      labelId = typeof body.labelId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(body.labelId) ? body.labelId : null;
+      if (!labelId) errors.push('"labelId" must be a Gmail label id');
+    } else if (body.labelId !== undefined) {
+      errors.push('"labelId" is only used in label mode');
+    }
+    const maxDays = mode === 'ALL_INBOX' ? ALL_INBOX_MAX_BACKFILL_DAYS : 30;
+    const backfillDays = body.backfillDays !== undefined ? body.backfillDays : enteringAllInbox ? 0 : Math.min(account.backfillDays, maxDays);
+    if (typeof backfillDays !== 'number' || !Number.isInteger(backfillDays) || backfillDays < 0 || backfillDays > maxDays) errors.push(`"backfillDays" must be 0-${maxDays}`);
+    if (enteringAllInbox && body.confirmAllInbox !== true) {
+      errors.push('All incoming emails mode gives the agent access to every incoming email in this mailbox and may send automatic replies. Confirm with "confirmAllInbox": true to activate it.');
+    }
     if (errors.length) throw new HttpError(400, 'Validation failed', errors);
-    const labels = await listLabels(account.id).catch((e: unknown) => {
-      throw new HttpError(502, `Could not load Gmail labels: ${errorMessage(e)}`);
-    });
-    const label = labels.find((l) => l.id === labelId);
-    if (!label) throw new HttpError(400, 'Validation failed', ['That label does not exist in the connected mailbox']);
-    const changed = label.id !== account.labelId;
+
+    let label: { id: string; name: string } | null = null;
+    if (mode === 'LABEL') {
+      const labels = await listLabels(account.id).catch((e: unknown) => {
+        throw new HttpError(502, `Could not load Gmail labels: ${errorMessage(e)}`);
+      });
+      label = labels.find((l) => l.id === labelId) ?? null;
+      if (!label) throw new HttpError(400, 'Validation failed', ['That label does not exist in the connected mailbox']);
+      // Importing the whole inbox goes through the confirmed all-incoming mode (with its stricter
+      // filtering). A mailbox already configured with INBOX as its label keeps working unchanged.
+      if (label.id === 'INBOX' && !(account.ingestionMode === 'LABEL' && account.labelId === 'INBOX')) {
+        throw new HttpError(400, 'Validation failed', ['To import the entire inbox, choose "All incoming emails" instead of a label']);
+      }
+    }
+
+    const now = new Date();
+    const scopeChanged = mode !== account.ingestionMode || enteringAllInbox || (mode === 'LABEL' && label!.id !== account.labelId);
+    const days = backfillDays as number;
     await db.gmailAccount.update({
       where: { id: account.id },
-      data: { labelId: label.id, labelName: label.name, backfillDays: backfillDays as number, ...(changed ? { historyId: null, connectedAt: new Date() } : {}) },
+      data: {
+        ingestionMode: mode,
+        backfillDays: days,
+        ...(label ? { labelId: label.id, labelName: label.name } : {}),
+        ...(mode === 'LABEL' ? { ingestionConfirmedAt: null, ingestionConfirmedBy: null } : {}),
+        ...(enteringAllInbox ? { ingestionConfirmedAt: now, ingestionConfirmedBy: req.user!.id } : {}),
+        // New scope: fresh cursor and a hard cutoff, so only mail from activation (minus the chosen history) is processed.
+        ...(scopeChanged ? { historyId: null, connectedAt: now, importFrom: new Date(now.getTime() - days * 86_400_000 - IMPORT_FROM_GRACE_MS) } : {}),
+      },
     });
-    await audit({ orgId: account.orgId, actorType: 'USER', actorId: req.user!.id, action: 'integration.gmail_settings_updated', data: { label: label.name, backfillDays } });
+    if (enteringAllInbox) {
+      const org = await db.organization.findUniqueOrThrow({ where: { id: account.orgId } });
+      await audit({
+        orgId: account.orgId,
+        actorType: 'USER',
+        actorId: req.user!.id,
+        action: 'integration.gmail_all_inbox_confirmed',
+        data: { mailbox: account.emailAddress, backfillDays: days, automationEnabled: org.emailAutomationEnabled },
+      });
+    }
+    await audit({ orgId: account.orgId, actorType: 'USER', actorId: req.user!.id, action: 'integration.gmail_settings_updated', data: { mode, label: label?.name ?? null, backfillDays: days, scopeChanged } });
     await startWatch(account.id);
     await enqueueJob({ kind: 'gmail-sync', accountId: account.id });
     res.json(await commerceStatus(account.orgId));
@@ -370,7 +436,7 @@ export function integrationsRouter() {
 
   api.post('/integrations/gmail/sync', requireAdmin, async (req: AuthedRequest, res) => {
     const account = await db.gmailAccount.findUnique({ where: { orgId: req.user!.orgId } });
-    if (!account || (account.status !== 'CONNECTED' && account.status !== 'ERROR') || !account.labelId) throw new HttpError(409, 'Connect Gmail and choose a support label first');
+    if (!account || (account.status !== 'CONNECTED' && account.status !== 'ERROR') || !ingestionConfigured(account)) throw new HttpError(409, 'Connect Gmail and choose which emails to import first');
     await rateLimit('gmail-manual-sync', account.id, 30, 3600);
     res.status(202).json({ queued: await enqueueJob({ kind: 'gmail-sync', accountId: account.id }) });
   });
@@ -473,7 +539,8 @@ export function webhookRouter() {
     }
     const mailbox = typeof data.emailAddress === 'string' ? data.emailAddress.toLowerCase() : '';
     const account = mailbox ? await db.gmailAccount.findUnique({ where: { activeEmailAddress: mailbox } }) : null;
-    if (account && message?.messageId) {
+    // Only mailboxes with a configured ingestion scope are synced; the sync itself reads only that scope.
+    if (account && ingestionConfigured(account) && message?.messageId) {
       try {
         await db.webhookEvent.create({
           data: { provider: 'gmail', externalId: String(message.messageId).slice(0, 200), orgId: account.orgId, topic: 'gmail/push', payload: { historyId: String(data.historyId ?? '') }, status: 'PROCESSED', processedAt: new Date() },

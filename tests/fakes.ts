@@ -227,6 +227,10 @@ export class FakeGoogle {
   /** 'network' after accepting, '500' after accepting, '429' before accepting */
   sendFailure: null | 'network' | '500' | '429' = null;
   getCalls = 0;
+  /** Query strings of messages.list / history.list calls, and bodies of users.watch calls. */
+  listCalls: URLSearchParams[] = [];
+  historyCalls: URLSearchParams[] = [];
+  watchCalls: { labelIds?: string[]; labelFilterBehavior?: string; topicName?: string }[] = [];
   private seq = 0;
 
   issue() {
@@ -294,6 +298,7 @@ export class FakeGoogle {
         const hit = this.sent.find((s) => Buffer.from(s.raw, 'base64url').toString().includes(`<${rfc}>`));
         return json(hit ? { messages: [{ id: hit.id, threadId: hit.threadId ?? 'new' }] } : {});
       }
+      this.listCalls.push(url.searchParams);
       const label = url.searchParams.get('labelIds');
       const after = Number(/after:(\d+)/.exec(q)?.[1] ?? 0) * 1000;
       const list = this.messages.filter((m) => (!label || m.labelIds.includes(label)) && Number(m.internalDate) >= after).reverse();
@@ -310,6 +315,7 @@ export class FakeGoogle {
         this.historyExpired = false;
         return json({ error: { code: 404, message: 'Requested entity was not found.' } }, 404);
       }
+      this.historyCalls.push(url.searchParams);
       const start = Number(url.searchParams.get('startHistoryId'));
       const label = url.searchParams.get('labelId');
       const added = this.messages.filter((m) => m.historyId > start && (!label || m.labelIds.includes(label)));
@@ -333,6 +339,7 @@ export class FakeGoogle {
       }
       return json({ id, threadId: body.threadId ?? `t-new-${id}`, labelIds: ['SENT'] });
     }
+    if (path === '/watch') this.watchCalls.push(JSON.parse(String(init.body)));
     if (path === '/watch') return json({ historyId: String(this.historyId), expiration: String(Date.now() + 7 * 86_400_000) });
     if (path === '/stop') return json({});
     return json({ error: { code: 404 } }, 404);

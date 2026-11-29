@@ -31,7 +31,7 @@ function Metric({ label, value, sub, icon: Icon, to }: { label: string; value: s
 interface SetupStatus {
   demo: boolean;
   shopify: { comingSoon?: boolean; serverConfigured: boolean; status: string | null; health: string };
-  gmail: { serverConfigured: boolean; status: string | null; labelId: string | null; health: string; automationEnabled: boolean };
+  gmail: { serverConfigured: boolean; status: string | null; ingestionConfigured: boolean; health: string; automationEnabled: boolean };
 }
 
 /** Guides a new workspace toward connecting real integrations. Hidden once everything is connected. */
@@ -40,7 +40,7 @@ function SetupChecklist() {
   if (!data || data.demo) return null;
   const items = [
     ...(data.shopify.comingSoon ? [] : [{ done: data.shopify.status === 'CONNECTED', label: 'Connect your Shopify store', hint: data.shopify.serverConfigured ? 'Imports orders and customers automatically.' : 'Not configured on this server yet (see README).' }]),
-    { done: data.gmail.status === 'CONNECTED' && Boolean(data.gmail.labelId), label: 'Connect your support Gmail and choose a label', hint: data.gmail.serverConfigured ? 'Customer emails become tickets; replies go out from your address.' : 'Not configured on this server yet (see README).' },
+    { done: data.gmail.status === 'CONNECTED' && data.gmail.ingestionConfigured, label: 'Connect your support Gmail and choose which emails to import', hint: data.gmail.serverConfigured ? 'Customer emails become tickets; replies go out from your address.' : 'Not configured on this server yet (see README).' },
     { done: data.gmail.automationEnabled, label: 'Activate automation', hint: 'Let the agent answer new emails automatically. Refunds still need your approval.' },
   ];
   if (items.every((i) => i.done)) return null;
