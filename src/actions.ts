@@ -353,3 +353,169 @@ async function fail(approval: ApprovalWithRun, error: string, action = 'approval
   });
   return { status: 'failed', detail: { error } };
 }
+
+// ---- Recovery of failed refunds ------------------------------------------------------------------
+
+/** Human-requested retries per refund after definitive failures. */
+export const MAX_REFUND_RECOVERIES = 3;
+
+/** A retry request that was refused; nothing was changed. `status` is the HTTP status to report. */
+export class RecoveryRefused extends Error {
+  readonly status: number;
+  constructor(message: string, status = 409) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export type RecoveryOutcome =
+  /** The provider already holds a successful refund: recorded, nothing re-sent. */
+  | { status: 'already_refunded'; refund: Record<string, unknown> }
+  /** The provider holds our refund, not yet settled: reconciliation continues, nothing re-sent. */
+  | { status: 'provider_pending'; refund: Record<string, unknown> }
+  /** The provider has no record of it: a new attempt is queued with the same approved parameters. */
+  | { status: 'retry_queued'; refund: Record<string, unknown> };
+
+/**
+ * Safe retry of a FAILED refund approval, requested by an administrator who re-confirms the exact
+ * approved parameters (their digest). Order of operations:
+ *  1. Tamper and binding checks (digest, workspace, order, customer, amount, currency, payment mode).
+ *  2. Reconcile with the provider using a strictly read-only lookup: if our refund exists there, its
+ *     real state is recorded (success is finalized and confirmed to the customer) and nothing is
+ *     sent again. If the provider cannot be checked, the retry is refused.
+ *  3. Provider-side preflight (read-only): e.g. a Shopify order refunded by anyone in the meantime,
+ *     or a changed refundable balance, refuses the retry.
+ *  4. Business rules are re-checked against current facts.
+ *  5. Only then: the approval returns to APPROVED and the refund row to PENDING with a fresh
+ *     idempotency key (the old key may be bound to the failed request at the provider), in one
+ *     conditional transaction, and the background reconciler dispatches it with the normal
+ *     claim-before-dispatch protocol. The unique refund-per-order row still prevents a second refund.
+ * Every step is audited, including the previous error and key.
+ */
+export async function retryFailedRefund(orgId: string, approvalId: string, actor: { userId: string; parametersDigest: string; note?: string }): Promise<RecoveryOutcome> {
+  const approval = await db.approvalRequest.findFirst({ where: { id: approvalId, orgId }, include: { run: true, refund: true } });
+  if (!approval) throw new RecoveryRefused('Not found', 404);
+  if (approval.status !== 'FAILED') throw new RecoveryRefused(`Only failed approvals can be retried (this one is ${approval.status.toLowerCase()})`);
+  if (actor.parametersDigest !== approval.parametersDigest) throw new RecoveryRefused('Approval parameters do not match what was reviewed');
+  if (digestOf(approval.parameters) !== approval.parametersDigest) {
+    await audit({ orgId, runId: approval.runId, ticketId: approval.run.ticketId, actorType: 'SYSTEM', action: 'approval.tamper_detected', data: { approvalId } });
+    throw new RecoveryRefused('Stored approval parameters have been modified; refusing to retry');
+  }
+  const params = approval.parameters as unknown as Params;
+  if (params.action !== approval.action || (params.orgId !== undefined && params.orgId !== orgId)) throw new RecoveryRefused('Approval parameters do not match this request');
+  const refundCents = approval.action === 'REFUND' ? params.amountCents ?? 0 : params.refundCents ?? 0;
+  if (refundCents <= 0) throw new RecoveryRefused('Only refunds can be retried; ask the agent to create a new request');
+  if (!config.agentEnabled) throw new RecoveryRefused('Agent disabled globally');
+  const org = await db.organization.findUniqueOrThrow({ where: { id: orgId } });
+  if (org.agentPaused) throw new RecoveryRefused('Agent is paused by the emergency kill switch');
+
+  const order = await db.order.findFirst({ where: { id: params.orderId, orgId }, include: { refund: true } });
+  if (!order || order.number !== params.orderNumber) throw new RecoveryRefused('Order no longer matches the approved parameters');
+  if (params.customerId !== undefined && order.customerId !== params.customerId) throw new RecoveryRefused('Order customer changed since approval');
+  if (order.currency !== params.currency || refundCents !== order.totalCents) throw new RecoveryRefused('Order amount or currency changed since approval');
+  if (order.refund && order.refund.approvalId !== approval.id) throw new RecoveryRefused('Another refund already exists for this order (duplicate refund prevented)');
+  const row = approval.refund;
+  if (row && row.status !== 'FAILED') throw new RecoveryRefused(`The refund is ${row.status.toLowerCase()}; it is reconciled automatically`);
+  if (row && row.recoveries >= MAX_REFUND_RECOVERIES) throw new RecoveryRefused(`This refund was already retried ${row.recoveries} times; issue or investigate it in the payment provider`);
+  const mode = row ? { mode: row.executionMode ?? '', allowed: true, reason: '' } : refundExecutionMode(org, order);
+  if (params.executionMode !== undefined && params.executionMode !== mode.mode) throw new RecoveryRefused(`Payment mode changed since approval (${params.executionMode} → ${mode.mode})`);
+  if (!row && !mode.allowed) throw new RecoveryRefused(`Cannot execute: ${mode.reason}`);
+
+  let provider: PaymentProvider;
+  try {
+    provider = row ? await providerForExisting(org, order, row) : await paymentProviderForOrder(org, order);
+  } catch (error) {
+    throw new RecoveryRefused(errorMessage(error));
+  }
+  const base = { orgId, runId: approval.runId, ticketId: approval.run.ticketId };
+  const request: RefundRequest = {
+    refundId: row?.id,
+    amountCents: refundCents,
+    currency: params.currency,
+    paymentIntentId: order.paymentIntentId,
+    idempotencyKey: row?.idempotencyKey ?? `opsdesk_refund_${approval.id}`,
+    externalOrderId: order.externalId,
+  };
+
+  // 2. What does the provider actually hold for this refund?
+  if (row) {
+    if (!provider.inspect) throw new RecoveryRefused('This payment provider cannot be checked automatically; verify the refund in the provider before retrying');
+    let found: RefundResult | null;
+    try {
+      found = await provider.inspect(request);
+    } catch (error) {
+      throw new RecoveryRefused(`Could not verify the refund with the payment provider, so it was not retried: ${errorMessage(error)}`, 503);
+    }
+    if (found?.status === 'failed') throw new RecoveryRefused(`The payment provider recorded this refund as failed (${found.providerRefundId}); resolve it in the provider`);
+    if (found) {
+      const moved = await db.$transaction(async (tx) => {
+        const a = await tx.approvalRequest.updateMany({ where: { id: approval.id, status: 'FAILED' }, data: { status: 'APPROVED', error: null } });
+        if (a.count === 0) return false;
+        await audit({ ...base, actorType: 'USER', actorId: actor.userId, action: 'refund.recovery_reconciled', data: { approvalId, refundId: row.id, previousError: row.error, providerRefundId: found.providerRefundId, providerStatus: found.providerStatus ?? null, note: actor.note ?? null } }, tx);
+        return true;
+      });
+      if (!moved) throw new RecoveryRefused('The approval changed concurrently');
+      const outcome = await record({ ...row, status: 'UNKNOWN' }, found);
+      const fresh = await db.refund.findUniqueOrThrow({ where: { id: row.id } });
+      if (outcome.kind === 'succeeded') {
+        await finalize({ ...approval, status: 'APPROVED' }, order, outcome.info);
+        await db.supportTicket.updateMany({ where: { id: approval.run.ticketId, status: { in: ['IN_PROGRESS', 'NEEDS_ATTENTION', 'OPEN', 'RESOLVED', 'WAITING_CUSTOMER'] } }, data: { status: 'RESOLVED' } });
+        const { queueSystemReply } = await import('./outbox.ts');
+        await queueSystemReply(approval.run.ticketId, `Good news: your refund for order ${order.number} has been confirmed by our payment provider. Depending on your bank it can take a few business days to appear.`, `refund-confirmed:${row.id}`);
+        return { status: 'already_refunded', refund: info(fresh) };
+      }
+      await db.supportTicket.update({ where: { id: approval.run.ticketId }, data: { status: 'IN_PROGRESS' } });
+      await enqueueJob({ kind: 'refund-reconcile', refundId: row.id }, { delayMs: 30_000 });
+      return { status: 'provider_pending', refund: info(fresh) };
+    }
+  }
+
+  // 3. Provider-side state still allows exactly the approved refund (read-only checks).
+  if (provider.preflight) {
+    try {
+      await provider.preflight(request);
+    } catch (error) {
+      throw new RecoveryRefused(`The payment provider state does not allow a retry: ${errorMessage(error)}`, error instanceof ProviderError && (error.opts.retryable || error.opts.ambiguous) ? 503 : 409);
+    }
+  }
+  // 4. Business rules against current facts (the failed row itself is not a refund).
+  const rule = refundEligibility(order, false, ruleOptions(org));
+  if (!rule.eligible) throw new RecoveryRefused(`Business rules no longer allow this refund: ${rule.reason}`);
+
+  // 5. Re-arm atomically; the reconciler dispatches with claim-before-dispatch.
+  const refund = await db.$transaction(async (tx) => {
+    const a = await tx.approvalRequest.updateMany({ where: { id: approval.id, status: 'FAILED' }, data: { status: 'APPROVED', error: null } });
+    if (a.count === 0) throw new RecoveryRefused('The approval changed concurrently');
+    let updated: Refund;
+    if (row) {
+      const recoveries = row.recoveries + 1;
+      const r = await tx.refund.updateMany({
+        where: { id: row.id, status: 'FAILED', recoveries: row.recoveries },
+        data: { status: 'PENDING', attempts: 0, recoveries, error: null, providerStatus: null, providerRefundId: null, idempotencyKey: `opsdesk_refund_${approval.id}_retry${recoveries}`, lastAttemptAt: null },
+      });
+      if (r.count === 0) throw new RecoveryRefused('The refund changed concurrently');
+      updated = await tx.refund.findUniqueOrThrow({ where: { id: row.id } });
+    } else {
+      updated = await tx.refund.create({
+        data: { orgId, orderId: order.id, approvalId: approval.id, amountCents: refundCents, currency: params.currency, provider: provider.name, executionMode: provider.mode, idempotencyKey: request.idempotencyKey, recoveries: 1 },
+      });
+    }
+    await tx.supportTicket.update({ where: { id: approval.run.ticketId }, data: { status: 'IN_PROGRESS' } });
+    await audit(
+      {
+        ...base,
+        actorType: 'USER',
+        actorId: actor.userId,
+        action: 'refund.retry_requested',
+        data: { approvalId, refundId: updated.id, previousError: row?.error ?? approval.error, previousIdempotencyKey: row?.idempotencyKey ?? null, idempotencyKey: updated.idempotencyKey, recoveries: updated.recoveries, providerRecord: 'none', parametersDigest: approval.parametersDigest, note: actor.note ?? null },
+      },
+      tx,
+    );
+    return updated;
+  }).catch((error: unknown) => {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new RecoveryRefused('A refund already exists for this order (duplicate refund prevented)');
+    throw error;
+  });
+  await enqueueJob({ kind: 'refund-reconcile', refundId: refund.id });
+  return { status: 'retry_queued', refund: info(refund) };
+}

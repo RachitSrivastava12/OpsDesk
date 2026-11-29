@@ -129,6 +129,7 @@ export async function commerceStatus(orgId: string) {
       lastSyncAt: iso(store?.lastSyncAt),
       webhooksRegisteredAt: iso(store?.webhooksRegisteredAt),
       webhookError: store?.webhookError ?? null,
+      webhookCheckedAt: iso(store?.webhookCheckedAt),
       lastError: store?.lastError ?? null,
       lastErrorAt: iso(store?.lastErrorAt),
       connectedAt: iso(store?.connectedAt),
@@ -321,6 +322,17 @@ export function integrationsRouter() {
     const queued = await enqueueJob({ kind: 'shopify-sync', storeId: store.id, full });
     await audit({ orgId: store.orgId, actorType: 'USER', actorId: req.user!.id, action: 'integration.shopify_sync_requested', data: { full } });
     res.status(202).json({ queued });
+  });
+
+  /** Re-registers webhooks now (idempotent: only missing topics are created). */
+  api.post('/integrations/shopify/webhooks', requireAdmin, async (req: AuthedRequest, res) => {
+    if (!config.features.shopify) throw new HttpError(404, SHOPIFY_COMING_SOON);
+    const store = await db.shopifyStore.findUnique({ where: { orgId: req.user!.orgId } });
+    if (!store || (store.status !== 'CONNECTED' && store.status !== 'ERROR')) throw new HttpError(409, 'Connect a Shopify store first');
+    await rateLimit('shopify-webhook-register', store.id, 10, 3600);
+    const result = await registerWebhooks(store.id);
+    await audit({ orgId: store.orgId, actorType: 'USER', actorId: req.user!.id, action: 'integration.shopify_webhooks_registered', data: { ok: result.ok, registered: result.registered, failed: result.failed } });
+    res.json(result);
   });
 
   api.delete('/integrations/shopify', requireAdmin, async (req: AuthedRequest, res) => {

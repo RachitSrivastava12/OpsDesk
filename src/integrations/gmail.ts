@@ -241,7 +241,7 @@ export function ingestionLabelId(a: IngestionFields): string | null {
 }
 
 /** Search terms that keep the all-incoming scan to genuine incoming mail (defence in depth: every message is filtered again after fetching). */
-const ALL_INBOX_QUERY = '-in:spam -in:trash -in:drafts -in:sent -in:chats -from:me -category:promotions -category:social -category:forums';
+const ALL_INBOX_QUERY = '-in:spam -in:trash -in:drafts -in:sent -in:chats -from:me -category:promotions -category:social -category:forums -category:updates';
 
 // ---- Message parsing ---------------------------------------------------------------------------
 
@@ -373,9 +373,10 @@ const AUTO_REPLY_SUBJECT = /^\s*(auto(matic)?[ -]?(reply|response|answer)|out of
 const BOUNCE_SUBJECT = /^\s*(undeliverable|undelivered mail|delivery status notification|delivery (has )?failed|mail delivery (failed|subsystem)|returned mail|failure notice|non-?delivery)/i;
 const NO_REPLY_SENDER = /^(no-?reply|do-?not-?reply|donotreply|notifications?|bounces?|mailer)([+._-][^@]*)?@/;
 /** Additional automated senders filtered in all-incoming mode (nobody pre-selected this mail). */
-const AUTOMATED_SENDER = /^(alerts?|news(letters?)?|marketing|promo(tions?)?|updates?|notify|digest|info-?mail)([+._-][^@]*)?@/;
-const BULK_HEADERS = ['Feedback-ID', 'X-Campaign', 'X-CampaignID', 'X-Mailchimp-Campaign', 'X-MC-User', 'X-Newsletter', 'X-SG-EID', 'X-Mailgun-Tag', 'List-Post', 'List-Help'];
-const NEWSLETTER_CATEGORIES = ['CATEGORY_PROMOTIONS', 'CATEGORY_SOCIAL', 'CATEGORY_FORUMS'];
+const AUTOMATED_SENDER = /^(alerts?|news(letters?)?|marketing|promo(tions?)?|updates?|notify|digest|info-?mail|security|accounts?|verify|verification|auth|login|signin|careers|jobs|recruiting|talent|hiring|welcome)([+._-][^@]*)?@/;
+const BULK_HEADERS = ['Feedback-ID', 'X-Campaign', 'X-CampaignID', 'X-Mailchimp-Campaign', 'X-MC-User', 'X-Newsletter', 'X-SG-EID', 'X-Mailgun-Tag', 'List-Post', 'List-Help', 'X-SES-Outgoing', 'X-PM-Message-Id', 'X-Mandrill-User', 'X-SFMC-Stack'];
+// CATEGORY_UPDATES is Gmail's tab for notifications, sign-in links, receipts and job-platform mail.
+const NEWSLETTER_CATEGORIES = ['CATEGORY_PROMOTIONS', 'CATEGORY_SOCIAL', 'CATEGORY_FORUMS', 'CATEGORY_UPDATES'];
 
 export function parseGmailMessage(msg: GmailMessage, mailbox: string, ownMessageIds: Set<string> = new Set(), opts: { mode?: GmailIngestionMode } = {}): ParsedEmail {
   const allInbox = opts.mode === 'ALL_INBOX';

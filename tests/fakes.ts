@@ -62,11 +62,14 @@ export class FakeShopify {
    * 'network-before' = throw before anything was created; 'concurrent' = the refund is created but
    * Shopify answers IDEMPOTENCY_CONCURRENT_REQUEST (an earlier request with the key is in flight).
    */
-  refundFailure: null | 'network' | '500' | 'network-before' | 'concurrent' = null;
+  refundFailure: null | 'network' | '500' | 'network-before' | 'concurrent' | 'rejected' = null;
   /** Simulates an app without protected customer data access (Order.email / Order.customer). */
   protectedDataDenied = false;
   refreshRejects = false;
   webhookSubscriptions: string[] = [];
+  /** Simulates an app whose protected customer data access is not approved yet: order/refund webhook topics are refused. */
+  webhookProtectedDenied = false;
+  webhookUri = '';
   private tokenSeq = 0;
 
   constructor(public shop = 'test-store.myshopify.com') {}
@@ -96,6 +99,10 @@ export class FakeShopify {
       if (this.throttleNext > 0) {
         this.throttleNext--;
         return json({ errors: [{ message: 'Throttled', extensions: { code: 'THROTTLED' } }], extensions: { cost: { requestedQueryCost: 10, throttleStatus: { currentlyAvailable: 0, restoreRate: 1000 } } } });
+      }
+      // Schema validation like Shopify's: UserError has only `field` and `message`.
+      if (/userErrors\s*\{[^}]*\bcode\b/.test(query)) {
+        return json({ errors: [{ message: "Field 'code' doesn't exist on type 'UserError'", extensions: { code: 'undefinedField', typeName: 'UserError', fieldName: 'code' } }] });
       }
       return this.graphql(op, query, variables);
     }
@@ -152,7 +159,12 @@ export class FakeShopify {
         // Like Shopify: the directive belongs on the refundCreate field, not on the operation.
         const key = /refundCreate\(input: \$input\)\s*@idempotent\(key: "([^"]+)"\)/.exec(query)?.[1];
         if (!key) return json({ errors: [{ message: 'Idempotency key required', extensions: { code: 'BAD_REQUEST' } }] });
-        if (this.refundFailure === 'network-before') {
+        if (this.refundFailure === 'rejected') {
+          // A definitive rejection before anything is created (e.g. a GraphQL validation error).
+          this.refundFailure = null;
+          return json({ errors: [{ message: "Field 'code' doesn't exist on type 'UserError'", extensions: { code: 'undefinedField' } }] });
+        }
+                if (this.refundFailure === 'network-before') {
           this.refundFailure = null;
           throw new TypeError('fetch failed: connect ECONNRESET');
         }
@@ -177,13 +189,22 @@ export class FakeShopify {
         }
         if (this.refundFailure === 'concurrent') {
           this.refundFailure = null;
-          return json({ data: { refundCreate: { refund: null, userErrors: [{ field: null, message: 'This request is currently in progress, please try again.', code: 'IDEMPOTENCY_CONCURRENT_REQUEST' }] } } });
+          // Shopify reports idempotency conflicts as top-level errors with extensions.code.
+          return json({ data: null, errors: [{ message: 'This request is currently in progress, please try again.', extensions: { code: 'IDEMPOTENCY_CONCURRENT_REQUEST' } }] });
         }
         return json({ data: { refundCreate: { refund: { id: refund.id, transactions: { nodes: [{ id: `${refund.id}-tx`, status: refund.status, kind: 'REFUND' }] } }, userErrors: [] } } });
       }
-      case 'Subscribe':
+      case 'Webhooks':
+        return json({ data: { webhookSubscriptions: { nodes: this.webhookSubscriptions.map((topic, i) => ({ id: `gid://shopify/WebhookSubscription/${i + 1}`, topic, uri: this.webhookUri })) } } });
+      case 'Subscribe': {
+        if (this.webhookProtectedDenied && /^(ORDERS|REFUNDS)_/.test(v.topic)) {
+          return json({ data: { webhookSubscriptionCreate: { webhookSubscription: null, userErrors: [{ field: ['webhookSubscription'], message: `You do not have permission to create or update webhooks with ${String(v.topic).toLowerCase().replace('_', '/')} topic. This topic contains protected customer data.` }] } } });
+        }
+        if (this.webhookSubscriptions.includes(v.topic)) return json({ data: { webhookSubscriptionCreate: { webhookSubscription: null, userErrors: [{ field: ['webhookSubscription', 'callbackUrl'], message: 'Address for this topic has already been taken' }] } } });
         this.webhookSubscriptions.push(v.topic);
-        return json({ data: { webhookSubscriptionCreate: { webhookSubscription: { id: 'gid://shopify/WebhookSubscription/1' }, userErrors: [] } } });
+        this.webhookUri = String(v.sub?.uri ?? '');
+        return json({ data: { webhookSubscriptionCreate: { webhookSubscription: { id: `gid://shopify/WebhookSubscription/${this.webhookSubscriptions.length}` }, userErrors: [] } } });
+      }
       default:
         if (/shop\s*\{\s*name/.test(query)) return json({ data: { shop: { name: 'Test Store' } } });
         return json({ errors: [{ message: `unknown op ${op}` }] });

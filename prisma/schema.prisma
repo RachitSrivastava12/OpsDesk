@@ -360,6 +360,8 @@ model AgentRun {
   steps          Int       @default(0)
   maxSteps       Int
   attempts       Int       @default(0)
+  // Provider rate-limit (HTTP 429) delays taken by this run; bounded separately from attempts.
+  rateLimitRetries Int     @default(0)
   // OpenAI-format conversation, persisted after every step so runs survive restarts.
   messages       Json      @default("[]")
   summary        String?
@@ -453,6 +455,8 @@ model Refund {
   // simulated | stripe_test | shopify_test | shopify_live
   executionMode    String?
   attempts         Int          @default(0)
+  // Human-requested retries after a definitive failure (each uses a fresh idempotency key).
+  recoveries       Int          @default(0)
   lastAttemptAt    DateTime?
   providerStatus   String?
   // Sanitized provider response (ids and statuses only).
@@ -599,6 +603,8 @@ model ShopifyStore {
   refreshTokenExpiresAt DateTime?
   webhooksRegisteredAt  DateTime?
   webhookError          String?
+  // Last webhook registration attempt (success or failure); drives automatic re-registration.
+  webhookCheckedAt      DateTime?
   syncStatus            SyncStatus       @default(IDLE)
   syncCursor            String?
   syncProgress          Json             @default("{}")

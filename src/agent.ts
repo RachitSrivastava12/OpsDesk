@@ -20,7 +20,7 @@ import { connectMcp, type McpConnection } from './mcp.ts';
 import { isAgentPaused, replyPhase } from './tools.ts';
 import { aiProviderForOrg, ConfigurationError } from './workspace.ts';
 
-export type RunOutcome = 'completed' | 'waiting_approval' | 'paused' | 'failed' | 'skipped' | 'deferred';
+export type RunOutcome = 'completed' | 'waiting_approval' | 'paused' | 'failed' | 'skipped' | 'deferred' | 'rate_limited';
 
 /** Providers that spend the server's (or a workspace's) real AI budget. */
 const isRealProvider = (p: AiProvider) => p.name === 'openai' || p.name === 'openrouter';
@@ -28,6 +28,17 @@ const isRealProvider = (p: AiProvider) => p.name === 'openai' || p.name === 'ope
 /** Errors that must not be retried (e.g. step limit exceeded). */
 export class TerminalError extends Error {}
 const LONG_RATE_LIMIT_MS = 15 * 60_000;
+const RATE_LIMIT_BACKOFF_CAP_MS = 10 * 60_000;
+
+/**
+ * Delay before a rate-limited run is tried again: the provider's Retry-After (plus a little jitter so
+ * runs of one workspace do not stampede), or exponential backoff from the configured base.
+ */
+export function rateLimitDelayMs(retryAfterMs: number | null, retry: number, random = Math.random) {
+  if (retryAfterMs !== null) return Math.max(1_000, Math.round(retryAfterMs * (1 + random() * 0.1)));
+  const exp = Math.min(RATE_LIMIT_BACKOFF_CAP_MS, config.ai.rateLimitBaseDelayMs * 2 ** retry);
+  return Math.round(exp * (0.75 + random() * 0.25));
+}
 class LeaseLost extends Error {}
 class TimeoutError extends Error {}
 
@@ -134,9 +145,17 @@ export async function processRun(runId: string, opts: ProcessOptions = {}): Prom
         outcome: result?.status ?? 'rejected',
         detail: result?.detail ?? { note: approval.decisionNote },
       };
+      const guidance =
+        update.outcome === 'executed'
+          ? 'The action is confirmed. Inform the customer with send_customer_reply.'
+          : update.outcome === 'pending' || update.outcome === 'unknown'
+            ? 'The action is NOT confirmed yet. Tell the customer it is being processed and that they will get a confirmation; never say it is complete.'
+            : update.outcome === 'failed'
+              ? 'The action FAILED and nothing was completed. Do NOT tell the customer it succeeded or was processed. Send a short reply that there was a problem and a teammate will follow up, then call escalate_to_human.'
+              : 'The request was rejected. Inform the customer with send_customer_reply.';
       messages.push({
         role: 'system',
-        content: `APPROVAL_UPDATE ${JSON.stringify(update)}\nAn administrator decided on your ${approval.action} request. Inform the customer accordingly with send_customer_reply.`,
+        content: `APPROVAL_UPDATE ${JSON.stringify(update)}\nAn administrator decided on your ${approval.action} request. ${guidance}`,
       });
       // Atomic: the conversation update and the "reported" marker commit together, so a crash
       // here can neither lose nor duplicate the outcome.
@@ -310,8 +329,13 @@ async function complete(runId: string, ticketId: string, leaseToken: string, bas
     });
     if (res.count === 0) throw new LeaseLost('Run lease lost');
     const unsettled = await tx.refund.count({ where: { approval: { runId }, status: { in: [...UNSETTLED_REFUND] } } });
+    // An approved action that failed to execute (e.g. the provider refused the refund) always needs a
+    // human, whatever the agent told the customer: it must never be closed as resolved.
+    const failedActions = await tx.approvalRequest.count({ where: { runId, status: 'FAILED' } });
     const replyFailed = phase.reply?.status === 'FAILED';
-    const status = unsettled
+    const status = failedActions
+      ? 'NEEDS_ATTENTION'
+      : unsettled
       ? 'IN_PROGRESS'
       : phase.escalated || replyFailed || !phase.replied
         ? 'NEEDS_ATTENTION'
@@ -324,7 +348,7 @@ async function complete(runId: string, ticketId: string, leaseToken: string, bas
         ...base,
         actorType: 'SYSTEM',
         action: 'run.completed',
-        data: { summary: summary.slice(0, 500), ticketStatus: status, replyId: phase.reply?.id ?? null, replyStatus: phase.reply?.status ?? null, escalated: phase.escalated, awaitingRefundConfirmation: unsettled > 0 },
+        data: { summary: summary.slice(0, 500), ticketStatus: status, replyId: phase.reply?.id ?? null, replyStatus: phase.reply?.status ?? null, escalated: phase.escalated, awaitingRefundConfirmation: unsettled > 0, failedActions },
       },
       tx,
     );
@@ -379,7 +403,11 @@ async function handleFailure(runId: string, ticketId: string, leaseToken: string
   const message = errorMessage(error);
   // A provider limit that will not lift soon (e.g. a daily free-model cap) is not worth more retries.
   const longRateLimit = error instanceof AiRateLimitError && error.retryAfterMs !== null && error.retryAfterMs > LONG_RATE_LIMIT_MS;
-  const terminal = finalAttempt || error instanceof TerminalError || longRateLimit;
+  if (error instanceof AiRateLimitError && !longRateLimit) {
+    const delayed = await delayForRateLimit(runId, leaseToken, base, error);
+    if (delayed) return delayed;
+  }
+  const terminal = finalAttempt || error instanceof TerminalError || longRateLimit || error instanceof AiRateLimitError;
   await db.$transaction(async (tx) => {
     const res = await tx.agentRun.updateMany({
       where: { id: runId, leaseToken, status: 'RUNNING' },
@@ -394,4 +422,34 @@ async function handleFailure(runId: string, ticketId: string, leaseToken: string
   log.warn(terminal ? 'Run failed' : 'Run attempt failed; will retry', { runId, error: message });
   if (terminal) return 'failed';
   throw error instanceof Error ? error : new Error(message); // let the queue retry with backoff
+}
+
+/**
+ * A provider 429 is not a failure of the run: it goes back to QUEUED with `queuedAt` set to when it may
+ * run again (so the reconciler does not re-dispatch it early), and the worker moves the BullMQ job to
+ * the delayed set without consuming an attempt. Everything already done stays done: the conversation,
+ * tool results, approvals and replies are persisted, and the resumed run continues from the last
+ * saved step. Bounded by AI_RATE_LIMIT_MAX_RETRIES; afterwards the run fails for a human.
+ * Returns null when the retry budget is exhausted.
+ */
+async function delayForRateLimit(runId: string, leaseToken: string, base: Base, error: AiRateLimitError): Promise<RunOutcome | null> {
+  const current = await db.agentRun.findUnique({ where: { id: runId }, select: { rateLimitRetries: true } });
+  if (!current || current.rateLimitRetries >= config.ai.rateLimitMaxRetries) return null;
+  const delayMs = Math.min(rateLimitDelayMs(error.retryAfterMs, current.rateLimitRetries), LONG_RATE_LIMIT_MS);
+  const notBefore = new Date(Date.now() + delayMs);
+  const moved = await db.$transaction(async (tx) => {
+    const res = await tx.agentRun.updateMany({
+      where: { id: runId, leaseToken, status: 'RUNNING', rateLimitRetries: current.rateLimitRetries },
+      data: { status: 'QUEUED', queuedAt: notBefore, lastError: errorMessage(error), rateLimitRetries: { increment: 1 }, leaseToken: null, leaseExpiresAt: null },
+    });
+    if (res.count === 0) return false;
+    await audit(
+      { ...base, actorType: 'SYSTEM', action: 'run.rate_limited', data: { error: errorMessage(error), retryAfterMs: error.retryAfterMs, delayMs, retry: current.rateLimitRetries + 1, maxRetries: config.ai.rateLimitMaxRetries } },
+      tx,
+    );
+    return true;
+  });
+  if (!moved) return 'skipped';
+  log.warn('Run rate limited by the AI provider; delayed retry scheduled', { runId, delayMs, retry: current.rateLimitRetries + 1 });
+  return 'rate_limited';
 }

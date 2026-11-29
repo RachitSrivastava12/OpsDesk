@@ -1,4 +1,4 @@
-import { Check, CircleCheck, CircleX, ShieldCheck, X } from 'lucide-react';
+import { Check, CircleCheck, CircleX, RotateCcw, ShieldCheck, X } from 'lucide-react';
 import { useState } from 'react';
 import { api, errorText, type ApprovalListItem, type Page } from '../lib/api.ts';
 import { dateOnly, dateTime, money, relative } from '../lib/format.ts';
@@ -41,7 +41,7 @@ const MODE: Record<string, { label: string; tone: 'neutral' | 'info' | 'warn' | 
 
 function ApprovalCard({ a, isAdmin, onDecided }: { a: ApprovalListItem; isAdmin: boolean; onDecided: () => void }) {
   const toast = useToast();
-  const [decision, setDecision] = useState<'APPROVE' | 'REJECT' | null>(null);
+  const [decision, setDecision] = useState<'APPROVE' | 'REJECT' | 'RETRY' | null>(null);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const amount = a.parameters.amountCents ?? a.parameters.refundCents ?? 0;
@@ -49,9 +49,29 @@ function ApprovalCard({ a, isAdmin, onDecided }: { a: ApprovalListItem; isAdmin:
   const customer = a.run.ticket.customer;
   const actionLabel = a.action === 'REFUND' ? 'Full refund' : amount > 0 ? 'Cancel order and refund payment' : 'Cancel order';
 
+  const RETRY_RESULT: Record<string, { tone: 'good' | 'info'; title: string; description: string }> = {
+    already_refunded: { tone: 'good', title: 'Refund found at the provider', description: 'The refund had already gone through. It is now recorded and the customer is notified; nothing was sent again.' },
+    provider_pending: { tone: 'info', title: 'Refund is pending at the provider', description: 'The provider already has this refund. OpsDesk will confirm it once it settles; nothing was sent again.' },
+    retry_queued: { tone: 'info', title: 'Retry queued', description: 'The provider had no record of this refund. OpsDesk will submit it once, with the same approved parameters.' },
+  };
+
   const decide = async () => {
     if (!decision) return;
     setBusy(true);
+    if (decision === 'RETRY') {
+      try {
+        const r = await api<{ status: string }>(`/api/approvals/${a.id}/retry`, { method: 'POST', body: { parametersDigest: a.parametersDigest, ...(note.trim() && { note: note.trim() }) } });
+        toast(RETRY_RESULT[r.status] ?? { tone: 'info', title: 'Retry requested', description: '' });
+        setDecision(null);
+        setNote('');
+        onDecided();
+      } catch (e) {
+        toast({ tone: 'bad', title: 'Retry refused', description: errorText(e) });
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     try {
       // The digest of the parameters shown here is sent back; the server refuses if anything changed.
       await api(`/api/approvals/${a.id}/decision`, { method: 'POST', body: { decision, parametersDigest: a.parametersDigest, ...(note.trim() && { note: note.trim() }) } });
@@ -171,6 +191,11 @@ function ApprovalCard({ a, isAdmin, onDecided }: { a: ApprovalListItem; isAdmin:
         )}
         {a.decisionNote && <p className="small muted">Note: “{a.decisionNote}”</p>}
         {a.error && <Callout tone="bad">{a.error}</Callout>}
+        {a.status === 'FAILED' && amount > 0 && isAdmin && (
+          <Button icon={RotateCcw} onClick={() => setDecision('RETRY')}>
+            Check provider and retry
+          </Button>
+        )}
       </div>
       <ConfirmDialog
         open={decision !== null}
@@ -178,15 +203,17 @@ function ApprovalCard({ a, isAdmin, onDecided }: { a: ApprovalListItem; isAdmin:
         onConfirm={decide}
         busy={busy}
         tone={decision === 'REJECT' ? 'danger' : 'primary'}
-        title={decision === 'APPROVE' ? `Approve ${a.action === 'REFUND' ? 'refund' : 'cancellation'} of ${a.parameters.orderNumber}?` : `Reject this ${a.action === 'REFUND' ? 'refund' : 'cancellation'}?`}
+        title={decision === 'RETRY' ? `Retry the refund of ${a.parameters.orderNumber}?` : decision === 'APPROVE' ? `Approve ${a.action === 'REFUND' ? 'refund' : 'cancellation'} of ${a.parameters.orderNumber}?` : `Reject this ${a.action === 'REFUND' ? 'refund' : 'cancellation'}?`}
         description={
-          decision === 'APPROVE'
+          decision === 'RETRY'
+            ? `OpsDesk first asks the payment provider whether this refund already exists. If it does, it is recorded and nothing is sent again. Only if the provider has no record, the refundable balance is unchanged and the policy still passes will OpsDesk submit a refund of exactly ${money(amount, currency)} once.`
+            : decision === 'APPROVE'
             ? amount > 0
               ? `OpsDesk will issue a refund of exactly ${money(amount, currency)} through ${a.execution ? MODE[a.execution.mode]?.text ?? 'the payment provider' : 'the payment provider'}. OpsDesk re-checks the policy and the refundable balance first. The customer is only told it succeeded once the provider confirms. This cannot be undone from OpsDesk.`
               : 'OpsDesk will cancel the order.'
             : 'Nothing will be refunded or cancelled. The agent will tell the customer the request was not approved.'
         }
-        confirmLabel={decision === 'APPROVE' ? 'Approve and execute' : 'Reject request'}
+        confirmLabel={decision === 'RETRY' ? 'Check and retry' : decision === 'APPROVE' ? 'Approve and execute' : 'Reject request'}
       >
         <JsonView label="Exact parameters you are deciding on" value={a.parameters} />
         <Field label="Note (optional)" htmlFor={`note-${a.id}`} hint="Saved in the audit log.">

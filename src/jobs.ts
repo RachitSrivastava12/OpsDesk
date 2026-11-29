@@ -15,6 +15,7 @@ export const JOBS_QUEUE = 'integration-jobs';
 
 export type JobData =
   | { kind: 'shopify-sync'; storeId: string; full?: boolean }
+  | { kind: 'shopify-webhooks'; storeId: string }
   | { kind: 'webhook'; eventId: string }
   | { kind: 'gmail-sync'; accountId: string }
   | { kind: 'email-send'; emailId: string }
@@ -43,6 +44,8 @@ const jobId = (d: JobData) => {
   switch (d.kind) {
     case 'shopify-sync':
       return `shopify-sync:${d.storeId}`;
+    case 'shopify-webhooks':
+      return `shopify-webhooks:${d.storeId}`;
     case 'webhook':
       return `webhook:${d.eventId}`;
     case 'gmail-sync':

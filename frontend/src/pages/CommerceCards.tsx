@@ -31,6 +31,7 @@ export interface CommerceStatus {
     lastSyncAt: string | null;
     webhooksRegisteredAt: string | null;
     webhookError: string | null;
+    webhookCheckedAt?: string | null;
     lastError: string | null;
     lastErrorAt: string | null;
     connectedAt: string | null;
@@ -181,6 +182,18 @@ function ShopifyConnectCard({ status, isAdmin, reload, initialShop }: ShopifyCar
       setBusy(undefined);
     }
   };
+  const registerWebhooks = async () => {
+    setBusy('webhooks');
+    try {
+      const r = await api<{ ok: boolean; error?: string }>('/api/integrations/shopify/webhooks', { method: 'POST' });
+      toast(r.ok ? { tone: 'good', title: 'Webhooks registered', description: 'Order updates now arrive in real time.' } : { tone: 'info', title: 'Some webhooks are still refused', description: r.error ?? '' });
+      reload();
+    } catch (err) {
+      toast({ tone: 'bad', title: 'Could not register webhooks', description: errorText(err) });
+    } finally {
+      setBusy(undefined);
+    }
+  };
   const disconnect = async () => {
     setBusy('disconnect');
     try {
@@ -239,7 +252,13 @@ function ShopifyConnectCard({ status, isAdmin, reload, initialShop }: ShopifyCar
               {s.lastErrorAt ? ` (${relative(s.lastErrorAt)})` : ''}. OpsDesk retries automatically; you can also sync now.
             </Callout>
           ) : null}
-          {s.webhookError && !s.webhooksRegisteredAt && <p className="muted small">{s.webhookError}</p>}
+          {s.webhookError && !s.webhooksRegisteredAt && (
+            <Callout tone="warn" title="Real-time webhooks are not active">
+              {s.webhookError}
+              {s.webhookCheckedAt ? ` (checked ${relative(s.webhookCheckedAt)})` : ''}
+              {s.importedOrders > 0 ? ' Orders still import through periodic sync.' : ''}
+            </Callout>
+          )}
           {isAdmin && (
             <div className="row wrap">
               <Button size="sm" icon={RefreshCw} onClick={() => sync(false)} loading={busy === 'sync'} disabled={s.syncStatus === 'RUNNING'}>
@@ -248,6 +267,11 @@ function ShopifyConnectCard({ status, isAdmin, reload, initialShop }: ShopifyCar
               <Button size="sm" variant="ghost" onClick={() => sync(true)} loading={busy === 'full'} disabled={s.syncStatus === 'RUNNING'}>
                 Full re-sync
               </Button>
+              {!s.webhooksRegisteredAt && status.shopify.publicWebhooks && (
+                <Button size="sm" variant="ghost" onClick={registerWebhooks} loading={busy === 'webhooks'}>
+                  Retry webhooks
+                </Button>
+              )}
               <Button size="sm" variant="ghost" icon={Trash2} onClick={() => setConfirm(true)}>
                 Disconnect
               </Button>

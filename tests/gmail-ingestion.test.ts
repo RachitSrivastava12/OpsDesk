@@ -221,7 +221,7 @@ describe('all incoming emails mode', () => {
     // is clamped to the activation cutoff.
     google.historyExpired = true;
     await db.gmailAccount.update({ where: { id: a.id }, data: { lastSyncAt: new Date(Date.now() - 5 * HOUR) } });
-    google.add({ from: 'New <new@example.com>', subject: 'After activation', text: 'hello there', labelIds: ['INBOX'] });
+    google.add({ from: 'New <new@example.com>', subject: 'After activation', text: 'Where is my order? It has not arrived.', labelIds: ['INBOX'] });
     expect(await sync(a.id)).toMatchObject({ created: 1 });
     const after = Number(/after:(\d+)/.exec(google.listCalls.at(-1)!.get('q')!)![1]) * 1000;
     expect(after).toBeGreaterThanOrEqual(Math.floor(activated.importFrom!.getTime() / 1000) * 1000);
@@ -234,8 +234,8 @@ describe('all incoming emails mode', () => {
 
   it('bounds an optional history import to the chosen window', async () => {
     const a = await connectMailbox(fx.org.id, { label: null });
-    google.add({ from: 'Recent <recent@example.com>', subject: 'Two hours ago', text: 'hello', labelIds: ['INBOX'], internalDate: String(Date.now() - 2 * HOUR) });
-    google.add({ from: 'Stale <stale@example.com>', subject: 'Three days ago', text: 'hello', labelIds: ['INBOX'], internalDate: String(Date.now() - 3 * 24 * HOUR) });
+    google.add({ from: 'Recent <recent@example.com>', subject: 'Two hours ago', text: 'I would like a refund for my order.', labelIds: ['INBOX'], internalDate: String(Date.now() - 2 * HOUR) });
+    google.add({ from: 'Stale <stale@example.com>', subject: 'Three days ago', text: 'I would like a refund for my order.', labelIds: ['INBOX'], internalDate: String(Date.now() - 3 * 24 * HOUR) });
     await activateAllInbox({ backfillDays: 1 });
     expect(await sync(a.id)).toMatchObject({ created: 1 });
     expect((await gmailTickets()).map((t) => t.subject)).toEqual(['Two hours ago']);
@@ -399,5 +399,71 @@ describe('reconnection (tenant safety)', () => {
     expect(a).toMatchObject({ emailAddress: google.mailbox, ingestionMode: 'LABEL', ingestionConfirmedAt: null, labelId: null, importFrom: null });
     expect(await sync(a.id)).toEqual({ skipped: true });
     expect((await c.request('GET', '/api/integrations/status')).body.gmail).toMatchObject({ ingestionConfigured: false, health: 'awaiting_sync' });
+  });
+});
+
+describe('support triage before tickets and autonomous replies', () => {
+  it('classifies sign-in links, job assessments, newsletters and personal mail as non-support', async () => {
+    const { triageSupportEmail } = await import('../src/email-triage.ts');
+    const t = (subject: string, body: string, fromEmail = 'someone@example.com', knownCustomer = false) => triageSupportEmail({ subject, body, fromEmail, knownCustomer }).verdict;
+    expect(t('Your sign-in link for Notion', 'Click here to log in. This link will expire in 10 minutes.')).toBe('not_support');
+    expect(t('Your verification code is 123456', 'Use this code to continue.')).toBe('not_support');
+    expect(t('Hi', 'Your one-time code is 884422. If you did not request this, ignore this email.')).toBe('not_support');
+    expect(t('Invitation: Online coding assessment for Backend Engineer', 'Please complete the HackerRank test within 7 days.')).toBe('not_support');
+    expect(t('Next steps', 'Thanks for your interest. Please complete the take-home assignment.', 'no-one@hire.lever.co')).toBe('not_support');
+    expect(t('Your application for Software Engineer', 'We received your job application.')).toBe('not_support');
+    expect(t('The Weekly Digest #42', 'Top stories this week...')).toBe('not_support');
+    expect(t('Thoughts on AI', 'Long read... https://substack.example/p/1 Unsubscribe from this list')).toBe('not_support');
+    expect(t('Dinner on Friday?', 'Hey! Are you free for dinner this Friday?')).toBe('uncertain');
+    expect(t('Dinner on Friday?', 'Hey! Are you free?', 'alex@example.com', true)).toBe('support'); // known customer
+    expect(t('Where is my package?', 'It has not arrived yet.')).toBe('support');
+    expect(t('Question', 'About order #1042, can I get a refund?')).toBe('support');
+    expect(t('Damaged item', 'The mug arrived broken, I want a replacement.')).toBe('support');
+  });
+
+  it('all-incoming mode: imports only support requests and never starts the agent for anything else', async () => {
+    await db.organization.update({ where: { id: fx.org.id }, data: { emailAutomationEnabled: true } });
+    const a = await connectMailbox(fx.org.id, { label: null });
+    await activateAllInbox();
+    const inbox = ['INBOX'];
+    google.add({ from: 'Notion <notify@mail.notion.so>', subject: 'Your sign-in link', text: 'Click to sign in. This link will expire in 15 minutes.', labelIds: inbox });
+    google.add({ from: 'Acme Talent <talent@acme.example>', subject: 'Coding assessment', text: 'Please complete the assessment.', labelIds: inbox });
+    google.add({ from: 'HR <hr@corp.example>', subject: 'Interview invitation - Backend role', text: 'We would like to schedule an interview.', labelIds: inbox });
+    google.add({ from: 'Writer <writer@personal.example>', subject: 'My monthly newsletter', text: 'Hello friends https://x.example unsubscribe', labelIds: inbox });
+    google.add({ from: 'Mom <mom@family.example>', subject: 'Sunday', text: 'Call me when you can, love you', labelIds: inbox });
+    google.add({ from: 'Bank <statements@bank.example>', subject: 'Statement ready', text: 'Your statement is ready', labelIds: ['INBOX', 'CATEGORY_UPDATES'] });
+    google.add({ from: 'Sam Buyer <sam@buyer.example>', subject: 'Refund please', text: 'My order arrived damaged, I would like a refund.', labelIds: inbox });
+
+    expect(await sync(a.id)).toMatchObject({ created: 1 });
+    const tickets = await gmailTickets();
+    expect(tickets.map((t) => t.subject)).toEqual(['Refund please']);
+    const runs = await db.agentRun.findMany({ where: { orgId: fx.org.id } });
+    expect(runs.map((r) => r.ticketId)).toEqual([tickets[0]!.id]);
+
+    const reasons = await ignoredReasons();
+    for (const [subject, reason] of [
+      ['Your sign-in link', /sign-in link/],
+      ['Coding assessment', /job application|assessment|recruiting/],
+      ['Interview invitation - Backend role', /job application, interview or assessment/],
+      ['My monthly newsletter', /newsletter/],
+      ['Sunday', /not recognised as a support request/],
+      ['Statement ready', /Gmail category/],
+    ] as const) {
+      expect(reasons.find((r) => r.startsWith(`${subject}:`)), subject).toMatch(reason);
+    }
+    // Ignored mail is recorded without its body.
+    expect(await db.inboundMessage.count({ where: { orgId: fx.org.id, status: 'IGNORED', bodyText: { not: '' } } })).toBe(0);
+  });
+
+  it('label mode: an unrecognised message becomes a ticket for a human, without an agent run', async () => {
+    await db.organization.update({ where: { id: fx.org.id }, data: { emailAutomationEnabled: true } });
+    const a = await connectMailbox(fx.org.id);
+    google.add({ from: 'Pat <pat@example.net>', subject: 'Quick question', text: 'Hey, do you have a minute to chat?', labelIds: ['Label_support', 'INBOX'] });
+    google.add({ from: 'Login <login@service.example>', subject: 'Your login code', text: 'Your login code is 123456', labelIds: ['Label_support', 'INBOX'] });
+    await sync(a.id);
+    const tickets = await gmailTickets();
+    expect(tickets.map((t) => [t.subject, t.status])).toEqual([['Quick question', 'NEEDS_ATTENTION']]);
+    expect(await db.agentRun.count({ where: { orgId: fx.org.id } })).toBe(0);
+    expect(await db.auditEvent.count({ where: { ticketId: tickets[0]!.id, action: 'ticket.triage_required' } })).toBe(1);
   });
 });

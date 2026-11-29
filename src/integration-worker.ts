@@ -11,7 +11,7 @@ import { db } from './db.ts';
 import { enqueueJob, type JobData } from './jobs.ts';
 import { ingestGmailMessage } from './inbound.ts';
 import { ingestionConfiguredWhere, startWatch, syncGmailAccount } from './integrations/gmail.ts';
-import { processShopifyWebhook, syncShopifyStore } from './integrations/shopify.ts';
+import { processShopifyWebhook, registerWebhooks, shopifyWebhookUrl, syncShopifyStore, WEBHOOK_RETRY_INTERVAL_MS } from './integrations/shopify.ts';
 import { log } from './log.ts';
 import { processEmail } from './outbox.ts';
 
@@ -19,6 +19,11 @@ export async function runJob(data: JobData): Promise<unknown> {
   switch (data.kind) {
     case 'shopify-sync':
       return syncShopifyStore(data.storeId, { full: data.full });
+    case 'shopify-webhooks': {
+      const store = await db.shopifyStore.findUnique({ where: { id: data.storeId } });
+      if (!store || (store.status !== 'CONNECTED' && store.status !== 'ERROR')) return 'noop';
+      return registerWebhooks(store.id);
+    }
     case 'webhook': {
       const event = await db.webhookEvent.findUnique({ where: { id: data.eventId } });
       if (!event || event.provider !== 'shopify') return 'noop';
@@ -37,7 +42,7 @@ const lastWatchAttempt = new Map<string, number>();
 
 export async function sweepDueWork(now = new Date()) {
   const ago = (ms: number) => new Date(now.getTime() - ms);
-  const counts = { shopify: 0, webhooks: 0, gmail: 0, emails: 0, refunds: 0 };
+  const counts = { shopify: 0, shopifyWebhooks: 0, webhooks: 0, gmail: 0, emails: 0, refunds: 0 };
 
   const stores = !config.features.shopify ? [] : await db.shopifyStore.findMany({
     where: {
@@ -48,6 +53,15 @@ export async function sweepDueWork(now = new Date()) {
     take: 200,
   });
   for (const s of stores) counts.shopify += Number(await enqueueJob({ kind: 'shopify-sync', storeId: s.id }));
+
+  // Webhook registration that failed (e.g. protected customer data not yet approved when the store
+  // was connected) is retried hourly until it succeeds, so a fixed grant clears the error by itself.
+  const unregistered = !config.features.shopify || !shopifyWebhookUrl().startsWith('https://') ? [] : await db.shopifyStore.findMany({
+    where: { status: { in: ['CONNECTED', 'ERROR'] }, webhooksRegisteredAt: null, OR: [{ webhookCheckedAt: null }, { webhookCheckedAt: { lt: ago(WEBHOOK_RETRY_INTERVAL_MS) } }] },
+    select: { id: true },
+    take: 50,
+  });
+  for (const s of unregistered) counts.shopifyWebhooks += Number(await enqueueJob({ kind: 'shopify-webhooks', storeId: s.id }));
 
   const events = await db.webhookEvent.findMany({
     where: { provider: 'shopify', OR: [{ status: 'RECEIVED', receivedAt: { lt: ago(30_000) } }, { status: 'FAILED', attempts: { lt: 6 }, receivedAt: { gt: ago(3 * 86_400_000) } }] },
@@ -96,6 +110,8 @@ export async function sweepDueWork(now = new Date()) {
       OR: [
         { status: { in: ['PROCESSING', 'UNKNOWN'] }, OR: [{ reconciledAt: null }, { reconciledAt: { lt: ago(60_000) } }] },
         { status: 'SUBMITTING', lastAttemptAt: { lt: ago(2 * 60_000) } },
+        // Re-armed by a human-requested retry whose enqueue was lost (dispatch still claims first).
+        { status: 'PENDING', recoveries: { gt: 0 }, approval: { status: 'APPROVED' }, updatedAt: { lt: ago(2 * 60_000) } },
       ],
     },
     select: { id: true },

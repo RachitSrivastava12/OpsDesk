@@ -11,6 +11,7 @@ import { db, Prisma, type GmailAccount } from './db.ts';
 import type { IdentityStatus } from './generated/prisma/enums.ts';
 import { parseGmailMessage, stripQuoted, type GmailMessage } from './integrations/gmail.ts';
 import { log } from './log.ts';
+import { triageSupportEmail } from './email-triage.ts';
 import { createTicket, startRunForTicket } from './tickets.ts';
 
 const MAX_TICKETS_PER_SENDER_DAY = 20;
@@ -103,6 +104,15 @@ export async function ingestGmailMessage(account: GmailAccount, msg: GmailMessag
     return 'appended';
   }
 
+  // New conversation: only support requests may become tickets / start the agent (see email-triage.ts).
+  const knownCustomer = Boolean(await db.customer.findUnique({ where: { orgId_email: { orgId, email: from.email } }, select: { id: true } }));
+  const triage = triageSupportEmail({ subject: parsed.subject, body: parsed.bodyText, fromEmail: from.email, knownCustomer });
+  if (triage.verdict === 'not_support' || (triage.verdict === 'uncertain' && account.ingestionMode === 'ALL_INBOX')) {
+    return (await record({ ...base, bodyText: '', status: 'IGNORED', ignoreReason: `not a support request: ${triage.reason}`.slice(0, 300) })) ? 'ignored' : 'duplicate';
+  }
+  // Label mode, but nothing in the message looks like support: a person decides, the agent does not run.
+  const needsTriage = triage.verdict === 'uncertain';
+
   let created = false;
   const input = { email: from.email, subject: parsed.subject.slice(0, 200).padEnd(3, '.'), body: parsed.bodyText.slice(0, 5000).padEnd(5, ' ') };
   const options = {
@@ -116,7 +126,11 @@ export async function ingestGmailMessage(account: GmailAccount, msg: GmailMessag
     },
   };
   try {
-    await createTicket(org, input, { type: 'CUSTOMER', id: from.email }, { ...options, enqueue: org.emailAutomationEnabled });
+    const { ticketId } = await createTicket(org, input, { type: 'CUSTOMER', id: from.email }, { ...options, enqueue: org.emailAutomationEnabled && !needsTriage });
+    if (needsTriage) {
+      await db.supportTicket.update({ where: { id: ticketId }, data: { status: 'NEEDS_ATTENTION' } });
+      await audit({ orgId, ticketId, actorType: 'SYSTEM', action: 'ticket.triage_required', data: { reason: triage.reason } });
+    }
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return 'duplicate';
     // Queue or quota limits: keep the ticket, but flag it for a human instead of dropping the email.

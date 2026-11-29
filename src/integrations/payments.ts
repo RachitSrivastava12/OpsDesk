@@ -41,6 +41,11 @@ export interface PaymentProvider {
   refund(request: RefundRequest): Promise<RefundResult>;
   /** Find the outcome of a previously dispatched refund. null = provider has no record of it. */
   lookup?(request: RefundRequest): Promise<RefundResult | null>;
+  /**
+   * Strictly read-only: what the provider recorded for this refund (null = nothing). Unlike
+   * `lookup`, it never sends a payment request. Used before a human-requested retry of a failed refund.
+   */
+  inspect?(request: RefundRequest): Promise<RefundResult | null>;
   /** Validates the provider-side state right before execution (amount, currency, refundable balance). */
   preflight?(request: RefundRequest): Promise<void>;
 }
@@ -55,6 +60,10 @@ export const mockPayments: PaymentProvider = {
   },
   async lookup(request) {
     return { providerRefundId: `mock_re_${request.idempotencyKey}`, status: 'succeeded', providerStatus: 'simulated' };
+  },
+  // Simulated refunds never fail after dispatch, so a failed simulated refund moved no (fake) money.
+  async inspect() {
+    return null;
   },
 };
 
@@ -91,10 +100,22 @@ export function stripePayments(secretKey: string, refunds?: StripeRefunds): Paym
       classifyStripe(error);
     }
   };
+  const inspect = async (request: RefundRequest): Promise<RefundResult | null> => {
+    if (!api.list) throw new ProviderError('Stripe refunds cannot be listed; check the refund in the Stripe dashboard');
+    if (!request.paymentIntentId || !request.refundId) return null;
+    try {
+      const page = await api.list({ payment_intent: request.paymentIntentId, limit: 100 });
+      const hit = page.data.find((r) => r.metadata?.opsdesk_refund_id === request.refundId);
+      return hit ? stripeStatus(hit) : null;
+    } catch (error) {
+      classifyStripe(error);
+    }
+  };
   return {
     name: 'stripe',
     mode: 'stripe_test',
     refund: create,
+    inspect,
     async lookup(request) {
       // Stripe idempotency keys make a replay with the same key and parameters safe: it returns the
       // original refund instead of creating a second one (keys are kept for at least 24 hours).
@@ -111,6 +132,9 @@ export function stripePayments(secretKey: string, refunds?: StripeRefunds): Paym
     },
   };
 }
+
+const IDEMPOTENCY_CONFLICT = /IDEMPOTENCY_(CONCURRENT_REQUEST|KEY_PARAMETER_MISMATCH)/;
+const IN_PROGRESS_MESSAGE = /currently in progress|still (being )?process/i;
 
 /** Shopify refundCreate (full refund of the order's suggested transactions) with an idempotency key. */
 export function shopifyPayments(storeId: string, mode: 'shopify_test' | 'shopify_live'): PaymentProvider {
@@ -153,34 +177,39 @@ export function shopifyPayments(storeId: string, mode: 'shopify_test' | 'shopify
       });
       const total = transactions.reduce((s, t) => s + toMinorUnits(t.amount, order.currencyCode), 0);
       if (total !== request.amountCents) throw new ProviderError('Shopify refund transactions do not add up to the approved amount');
-      let data: { refundCreate: { refund: { id: string; transactions: { nodes: { id: string; status: string; kind: string }[] } } | null; userErrors: { field?: string[]; message: string; code?: string | null }[] } };
+      // RefundCreatePayload.userErrors is [UserError!]! and UserError has only `field` and `message`
+      // (no `code`): selecting `code` fails GraphQL validation for the whole mutation.
+      let data: { refundCreate: { refund: { id: string; transactions: { nodes: { id: string; status: string; kind: string }[] } } | null; userErrors: { field?: string[] | null; message: string }[] } };
       try {
         data = await graphql(
           storeId,
           `mutation Refund($input: RefundInput!) {
             refundCreate(input: $input) @idempotent(key: "${shopifyIdempotencyKey(request.idempotencyKey)}") {
               refund { id transactions(first: 10) { nodes { id status kind } } }
-              userErrors { field message code }
+              userErrors { field message }
             }
           }`,
           { input: { orderId: order.id, note: refundNote(request.refundId), notify: false, transactions } },
           { mutation: true },
         );
       } catch (error) {
-        if (error instanceof ProviderError && /IDEMPOTENCY_CONCURRENT_REQUEST/.test(error.message)) throw new ProviderError(error.message, { ambiguous: true, retryable: true });
+        // Idempotency conflicts are reported as top-level GraphQL errors (extensions.code): an earlier
+        // request with this key may still be processed, so the outcome is unknown, not failed.
+        if (error instanceof ProviderError && (IDEMPOTENCY_CONFLICT.test(error.opts.code ?? '') || IDEMPOTENCY_CONFLICT.test(error.message))) {
+          throw new ProviderError(`Shopify is still processing this refund: ${error.message}`.slice(0, 300), { ambiguous: true, retryable: true, code: error.opts.code });
+        }
         if (error instanceof ProviderError && (error.opts.ambiguous || error.opts.retryable)) throw new ProviderError(error.message, { ambiguous: true, retryable: true });
         throw error;
       }
       const r = data.refundCreate;
-      // An earlier request with this key is still being processed by Shopify: the refund may yet be
-      // created, so this is not a failure. Record it as unknown and reconcile (lookup by note) later.
-      const inFlight = r.userErrors.find((e) => e.code === 'IDEMPOTENCY_CONCURRENT_REQUEST');
+      const inFlight = r.userErrors.find((e) => IN_PROGRESS_MESSAGE.test(e.message));
       if (inFlight) throw new ProviderError(`Shopify is still processing this refund: ${inFlight.message}`.slice(0, 300), { ambiguous: true, retryable: true });
       if (r.userErrors.length || !r.refund) throw new ProviderError(`Shopify refused the refund: ${r.userErrors.map((e) => e.message).join('; ').slice(0, 300) || 'no refund returned'}`);
       const txs = r.refund.transactions.nodes;
       return { providerRefundId: r.refund.id, status: refundOutcome(txs), providerStatus: txs.map((t) => t.status).join(','), response: { id: r.refund.id, transactions: txs } };
     },
     lookup: find,
+    inspect: find,
   };
 }
 

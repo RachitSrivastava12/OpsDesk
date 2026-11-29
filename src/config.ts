@@ -53,6 +53,10 @@ export const config = {
     maxToolCalls: int('MAX_TOOL_CALLS_PER_RUN', 25, 1, 200),
     timeoutMs: int('AGENT_TIMEOUT_MS', 60_000, 1_000, 15 * 60_000),
     requestRetries: int('OPENAI_MAX_RETRIES', 3, 0, 5),
+    /** Delayed (BullMQ) retries after a provider 429 that outlasted the in-request retries. */
+    rateLimitMaxRetries: int('AI_RATE_LIMIT_MAX_RETRIES', 6, 0, 50),
+    /** Backoff base when the provider sends no Retry-After; doubles per retry, capped at 10 minutes. */
+    rateLimitBaseDelayMs: int('AI_RATE_LIMIT_BASE_DELAY_MS', 15_000, 1, 600_000),
     sharedDailyRunLimit: int('SHARED_AI_RUNS_PER_ORG_DAY', 50, 1, 100_000),
   },
   /** Cost controls for the server-managed AI key. Counted per UTC day, persisted in usage_daily. */

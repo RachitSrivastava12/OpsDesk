@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { mockProvider, setAiProvider, type AiProvider } from '../src/ai.ts';
+import { AiRateLimitError, mockProvider, setAiProvider, type AiProvider } from '../src/ai.ts';
 import { db } from '../src/db.ts';
 import type { RunStatus } from '../src/generated/prisma/enums.ts';
 import { closeQueue, getQueue, reconcile } from '../src/queue.ts';
@@ -161,5 +161,32 @@ describe('worker retries and recovery', () => {
     await reconcile();
     expect(await db.auditEvent.count({ where: { runId: run.id, action: 'run.redispatched' } })).toBe(0);
     expect(await getQueue().getJob(run.id)).toBeUndefined();
+  });
+
+  it('delays a rate-limited run in BullMQ by Retry-After without consuming an attempt or repeating tool calls', async () => {
+    const real = mockProvider();
+    let calls = 0;
+    const limited: AiProvider = {
+      name: 'mock',
+      model: 'rate-limited',
+      async next(m, t, s) {
+        calls++;
+        // Fail the 3rd model call (after record_intent and get_customer have run) twice, like a 429 burst.
+        if (calls === 3 || calls === 4) throw new AiRateLimitError('OpenRouter rate limit (429)', 1_200);
+        return real.next(m, t, s);
+      },
+    };
+    setAiProvider(limited);
+    const { run } = await createTicketRun(fx.org.id, 'priya@example.com', 'Status', 'Where is NS-1004?');
+    const started = Date.now();
+    // attempts: 1 - any consumed attempt would make the run fail instead of completing.
+    await getQueue().add('process-run', { runId: run.id }, { jobId: run.id, attempts: 1, removeOnComplete: true, removeOnFail: true });
+    const done = await runReaches(run.id, 'COMPLETED');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2 * 1_200);
+    expect(done.rateLimitRetries).toBe(2);
+    expect(await db.auditEvent.count({ where: { runId: run.id, action: 'run.rate_limited' } })).toBe(2);
+    const tools = await db.toolExecution.findMany({ where: { runId: run.id }, orderBy: { createdAt: 'asc' } });
+    expect(tools.map((t) => t.name)).toEqual(['record_intent', 'get_customer', 'get_order', 'send_customer_reply']); // nothing repeated
+    expect(await db.emailMessage.count({ where: { runId: run.id } })).toBe(1);
   });
 });

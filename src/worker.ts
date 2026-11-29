@@ -22,6 +22,15 @@ export function startWorker(opts: { processOptions?: Omit<ProcessOptions, 'final
         await job.moveToDelayed(Date.now() + 2_000 + Math.floor(Math.random() * 3_000), token);
         throw new DelayedError();
       }
+      if (outcome === 'rate_limited') {
+        // The AI provider asked us to slow down: wait until the run's queuedAt (Retry-After or backoff,
+        // persisted by the agent) without consuming an attempt. The retry count is bounded on the run.
+        const run = await db.agentRun.findUnique({ where: { id: String(job.data.runId) }, select: { queuedAt: true, status: true } });
+        if (run?.status === 'QUEUED') {
+          await job.moveToDelayed(Math.max(run.queuedAt.getTime(), Date.now() + 1_000), token);
+          throw new DelayedError();
+        }
+      }
       return outcome;
     },
     { connection, prefix: config.queuePrefix, concurrency: config.worker.concurrency },

@@ -291,6 +291,15 @@ async function runTool(ctx: ToolContext, name: string, args: Record<string, unkn
       if (prior && prior.body === message) return { status: deliveryStatus(prior.status), messageId: prior.id, duplicate: true };
       if (prior || replied) throw new ToolDenied('A reply was already sent for this update. Do not send another; finish with a one-line internal summary.');
       if (sent >= MAX_REPLIES_PER_RUN) throw new ToolDenied(`Reply limit (${MAX_REPLIES_PER_RUN}) reached for this run`);
+      // Deterministic guard: the customer is never told a refund is done unless a payment provider
+      // confirmed one for this customer (an OpsDesk refund that SUCCEEDED, or an order the store
+      // itself reports as refunded). Prompts alone are not trusted with this.
+      if (claimsRefundCompleted(message) && !(await refundConfirmedForCustomer(ctx.orgId, customer?.id ?? null))) {
+        await audit({ orgId: ctx.orgId, runId: run.id, ticketId: ticket.id, actorType: 'SYSTEM', action: 'agent.false_refund_claim_blocked', data: { excerpt: message.slice(0, 300) } });
+        throw new ToolDenied(
+          'This reply says a refund is complete, but no refund for this customer has been confirmed by the payment provider. Do not claim a refund was processed, issued or completed. Tell the customer the request is being reviewed and a teammate will follow up, then call escalate_to_human.',
+        );
+      }
       // The recipient is fixed to the ticket's address; the outbox sends it (or records it as simulated).
       const { email, duplicate } = await queueReply({ ticketId: ticket.id, orgId: ctx.orgId, runId: run.id, body: message, kind: 'AGENT', idempotencyKey });
       // Lost a race with a concurrent call for the same phase: the stored reply stands, never a second one.
@@ -309,6 +318,29 @@ async function runTool(ctx: ToolContext, name: string, args: Record<string, unkn
       };
     }
   }
+}
+
+/**
+ * True when a reply asserts that a refund has already happened ("your refund has been processed",
+ * "you have been refunded", "refund is complete"...). Statements about approval, processing in
+ * progress or negations ("has not been processed") do not match.
+ */
+export function claimsRefundCompleted(message: string) {
+  const t = message.toLowerCase().replace(/\s+/g, ' ');
+  return (
+    /\brefund(s)?\b[^.!?\n]{0,60}?\b(has|have|was|were|is|got|'s)( now| already| successfully| been)* (been )?(processed|issued|completed|sent|refunded|credited|finalized|finalised|paid|returned|executed|confirmed)\b/.test(t) ||
+    /\b(we|i)( have|'ve)? (successfully |now |already )?(refunded|issued (you )?(a|the|your) (full )?refund|processed (your|the|a) (full )?refund)\b/.test(t) ||
+    /\byou('ve| have)? (been|were) (fully )?refunded\b/.test(t) ||
+    /\brefund (is |was )?(now )?(complete|completed|successful|done|finished)\b/.test(t)
+  );
+}
+
+async function refundConfirmedForCustomer(orgId: string, customerId: string | null) {
+  if (!customerId) return false;
+  const confirmed = await db.order.count({
+    where: { orgId, customerId, OR: [{ refund: { status: 'SUCCEEDED' } }, { status: 'REFUNDED' }, { refundedCents: { gt: 0 }, refund: null }] },
+  });
+  return confirmed > 0;
 }
 
 const deliveryStatus = (s: string) =>

@@ -3,6 +3,7 @@
 
 import express from 'express';
 import { randomUUID } from 'node:crypto';
+import { retryFailedRefund, RecoveryRefused } from '../actions.ts';
 import { audit, digestOf } from '../audit.ts';
 import { authenticate, HttpError, requireAdmin, type AuthedRequest } from '../auth.ts';
 import { config, describeConfig } from '../config.ts';
@@ -398,6 +399,30 @@ export function appRouter() {
     });
     if (resumed) await dispatchRun(user.orgId, approval.runId);
     res.json({ status, resumed });
+  });
+
+  const retrySchema: ObjectSchema = {
+    type: 'object',
+    properties: { parametersDigest: { type: 'string', pattern: '^[a-f0-9]{64}$' }, note: { type: 'string', maxLength: 1000 } },
+    required: ['parametersDigest'],
+    additionalProperties: false,
+  };
+
+  /**
+   * Retry a FAILED refund approval. The administrator re-confirms the exact approved parameters; the
+   * provider is reconciled (read-only) first, so a refund that actually went through is recorded
+   * instead of being sent again. See retryFailedRefund for the full protocol.
+   */
+  api.post('/approvals/:id/retry', requireAdmin, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const input = parse<{ parametersDigest: string; note?: string }>(retrySchema, req.body);
+    try {
+      const outcome = await retryFailedRefund(user.orgId, id(req.params.id), { userId: user.id, parametersDigest: input.parametersDigest, note: input.note });
+      res.json(outcome);
+    } catch (error) {
+      if (error instanceof RecoveryRefused) throw new HttpError(error.status, error.message);
+      throw error;
+    }
   });
 
   // ---- Customers & orders --------------------------------------------------------------------

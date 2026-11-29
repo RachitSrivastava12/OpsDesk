@@ -263,35 +263,75 @@ export async function graphql<T>(storeId: string, query: string, variables: Reco
 
 export const WEBHOOK_TOPICS = ['ORDERS_CREATE', 'ORDERS_UPDATED', 'ORDERS_CANCELLED', 'ORDERS_FULFILLED', 'ORDERS_PAID', 'REFUNDS_CREATE', 'APP_UNINSTALLED'] as const;
 
-/** Subscribes to order/refund/uninstall webhooks. Requires a public HTTPS APP_URL. */
-export async function registerWebhooks(storeId: string): Promise<{ ok: boolean; error?: string }> {
+/** How long a failed webhook registration waits before the background sweep tries again. */
+export const WEBHOOK_RETRY_INTERVAL_MS = 60 * 60_000;
+
+const PROTECTED_DATA_ERROR = /protected customer data|not approved to (access|use|subscribe)/i;
+
+/**
+ * Subscribes to order/refund/uninstall webhooks. Requires a public HTTPS APP_URL.
+ *
+ * Idempotent and self-healing: existing subscriptions to our endpoint are read first and only missing
+ * topics are created, so it is safe to run again at any time. The stored result always reflects the
+ * latest attempt (`webhookCheckedAt`): a topic that failed earlier - typically because protected
+ * customer data access had not been approved yet when the store was connected - is retried by the
+ * background sweep and after a successful order sync, and the error clears once it succeeds.
+ */
+export async function registerWebhooks(storeId: string): Promise<{ ok: boolean; error?: string; registered: string[]; failed: string[] }> {
+  const checkedAt = new Date();
   if (!shopifyWebhookUrl().startsWith('https://')) {
     const error = 'Webhooks need a public HTTPS APP_URL; OpsDesk keeps the store in sync by polling instead.';
-    await db.shopifyStore.update({ where: { id: storeId }, data: { webhookError: error } });
-    return { ok: false, error };
+    await db.shopifyStore.update({ where: { id: storeId }, data: { webhookError: error, webhookCheckedAt: checkedAt } });
+    return { ok: false, error, registered: [], failed: [...WEBHOOK_TOPICS] };
   }
-  const errors: string[] = [];
+  const uri = shopifyWebhookUrl();
+  const existing = new Set<string>();
+  try {
+    const list = await graphql<{ webhookSubscriptions: { nodes: { id: string; topic: string; uri?: string | null }[] } }>(
+      storeId,
+      `query Webhooks { webhookSubscriptions(first: 100) { nodes { id topic uri } } }`,
+    );
+    for (const n of list.webhookSubscriptions.nodes) if (!n.uri || n.uri === uri) existing.add(n.topic);
+  } catch (error) {
+    log.warn('Listing Shopify webhook subscriptions failed; creating all topics', { storeId, error: errorMessage(error) });
+  }
+  const registered: string[] = [];
+  const failed: { topic: string; message: string }[] = [];
   for (const topic of WEBHOOK_TOPICS) {
+    if (existing.has(topic)) {
+      registered.push(topic);
+      continue;
+    }
     try {
-      const r = await graphql<{ webhookSubscriptionCreate: { userErrors: { message: string }[] } }>(
+      const r = await graphql<{ webhookSubscriptionCreate: { userErrors: { field?: string[] | null; message: string }[] } }>(
         storeId,
         `mutation Subscribe($topic: WebhookSubscriptionTopic!, $sub: WebhookSubscriptionInput!) {
           webhookSubscriptionCreate(topic: $topic, webhookSubscription: $sub) { webhookSubscription { id } userErrors { field message } }
         }`,
-        { topic, sub: { uri: shopifyWebhookUrl() } },
+        { topic, sub: { uri } },
         { mutation: true },
       );
       const errs = r.webhookSubscriptionCreate.userErrors.filter((e) => !/already been taken|already exists/i.test(e.message));
-      if (errs.length) errors.push(`${topic}: ${errs.map((e) => e.message).join(', ')}`);
+      if (errs.length) failed.push({ topic, message: errs.map((e) => e.message).join(', ') });
+      else registered.push(topic);
     } catch (error) {
-      errors.push(`${topic}: ${errorMessage(error)}`);
+      failed.push({ topic, message: errorMessage(error) });
     }
   }
+  const protectedTopics = failed.filter((f) => PROTECTED_DATA_ERROR.test(f.message)).map((f) => f.topic);
+  const other = failed.filter((f) => !PROTECTED_DATA_ERROR.test(f.message));
+  const parts = [
+    ...(protectedTopics.length
+      ? [`${protectedTopics.join(', ')}: Shopify has not approved this app's protected customer data access for webhooks yet. Approve it in the Shopify Dev Dashboard (app → API access → Protected customer data); OpsDesk retries automatically and polls orders meanwhile.`]
+      : []),
+    ...other.map((f) => `${f.topic}: ${f.message}`),
+  ];
+  const error = parts.join(' | ').slice(0, 1000);
   await db.shopifyStore.update({
     where: { id: storeId },
-    data: errors.length ? { webhookError: errors.join(' | ').slice(0, 1000) } : { webhookError: null, webhooksRegisteredAt: new Date() },
+    data: failed.length ? { webhookError: error, webhookCheckedAt: checkedAt, webhooksRegisteredAt: null } : { webhookError: null, webhookCheckedAt: checkedAt, webhooksRegisteredAt: checkedAt },
   });
-  return errors.length ? { ok: false, error: errors.join(' | ') } : { ok: true };
+  return failed.length ? { ok: false, error, registered, failed: failed.map((f) => f.topic) } : { ok: true, registered, failed: [] };
 }
 
 // ---- Orders: mapping and idempotent upserts ----------------------------------------------------
@@ -472,6 +512,12 @@ export async function syncShopifyStore(storeId: string, opts: { full?: boolean }
       data: { syncStatus: 'SUCCEEDED', lastSyncAt: new Date(), syncCursor: null, syncHighWater: highWater ?? now, lastError: null, status: 'CONNECTED' },
     });
     if (full) await audit({ orgId: store.orgId, actorType: 'SYSTEM', action: 'integration.shopify_synced', data: { shop: store.shopDomain, ...progress } });
+    // A successful sync proves the store's access works now: webhook topics that failed earlier
+    // (e.g. before protected customer data access was approved) are retried instead of showing a
+    // stale error. Throttled by webhookCheckedAt; never fails the sync.
+    if (store.webhookError && (!store.webhookCheckedAt || Date.now() - store.webhookCheckedAt.getTime() > 5 * 60_000)) {
+      await registerWebhooks(storeId).catch((e: unknown) => log.warn('Webhook re-registration failed', { storeId, error: errorMessage(e) }));
+    }
     return { skipped: false as const, ...progress };
   } catch (error) {
     const message = errorMessage(error);
